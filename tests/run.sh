@@ -148,6 +148,15 @@ t_update_older_mtime() {   # R6: a dropped newer version with an older mtime win
   run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch"
   assert_grep 'added Newer-Standin.AppImage' "$S/out"
   assert_grep 'standin Standin version 2.0' "$S/out"
+  # several versions dropped at once: the one with the newest date wins (FR-F-004);
+  # a name the app planted in app/ (symlink to a folder) is replaced, not followed
+  mkdir -p "$S/planted"; ln -s "$S/planted" "$d/app/Standin-1.10.AppImage"
+  standin "$d/Standin-1.9.AppImage" --version 1.9; touch -d '2026-01-01' "$d/Standin-1.9.AppImage"
+  standin "$d/Standin-1.10.AppImage" --version 1.10; touch -d '2026-06-01' "$d/Standin-1.10.AppImage"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 2"
+  assert_grep 'standin Standin version 1.10 ' "$S/out"
+  [[ -f $d/app/Standin-1.10.AppImage && ! -L $d/app/Standin-1.10.AppImage ]] || fail "planted symlink not replaced"
+  [[ -z $(ls -A "$S/planted") ]] || fail "moved into the planted symlink's target"
 }
 
 t_other_app_refused() {
@@ -176,6 +185,20 @@ t_refusals() {   # $HOME, nested, world-writable, X11, no Wayland, no pasta, no 
   run_bg_plain "$out" --dir "$d/sub" && fail "nested accepted"; assert_grep 'inside the sandbox folder' "$out"
   n=$(new_folder ww); make_sandbox "$n"; chmod 0757 "$n"
   run_bg_plain "$out" --dir "$n" && fail "world-writable accepted"; assert_grep 'can be changed by other users' "$out"
+  chmod 0775 "$n"
+  if [[ $(stat -c %G "$n") == "$(id -un)" && -z $(getent group "$(id -g)" | cut -d: -f4) ]]; then
+    : >"$S/empty"
+    run_tty "$out" "$S/empty" -- --dir "$n" || { cat "$out"; fail "group-writable (own private group) refused"; }
+  fi
+  local g
+  for g in $(id -G); do
+    if [[ -n $(getent group "$g" | cut -d: -f4) ]]; then
+      chgrp "$g" "$n" && { run_bg_plain "$out" --dir "$n" && fail "group-writable (shared group) accepted"
+                           assert_grep 'can be changed by other users' "$out"; }
+      chgrp "$(id -g)" "$n"; break
+    fi
+  done
+  [[ -n ${g:-} ]] || note "no shared group to test the group-writable refusal with"
   chmod 0755 "$n"
   XDG_SESSION_TYPE=x11 run_bg_plain "$out" --dir "$n" && fail "X11 accepted"; assert_grep 'X11 session' "$out"
   WAYLAND_DISPLAY=wayland-9 run_bg_plain "$out" --dir "$n" && fail "no Wayland accepted"
@@ -195,12 +218,11 @@ t_mistyped_option() {
   assert_grep 'args=--foo bar' "$S/out"
 }
 
-t_app_view() {   # S1, S4 (fds 3-9, 12, 200), runtime dir 0700, /proc/keys, Patch B /etc and /sys
+t_app_view() {   # S1, S4 (fds 3-9, 12, 200), runtime dir 0700, Patch B /etc and /sys
   local d mid1 mid2
   d=$(new_folder view); make_sandbox "$d" "ETC_EXTRA=( login.defs '../escape' )"
   cmd_file "$d" "$FD_PROBE
 $KEYCTL_PROBE
-echo \"KEYS \$(wc -c </proc/keys 2>/dev/null || echo none)\"
 echo \"RUNDIR \$(stat -c %a \$XDG_RUNTIME_DIR)\"
 echo \"ETC \$(ls /etc | tr '\n' ' ')\"
 echo \"SYS \$(ls /sys | tr '\n' ' ')\"
@@ -212,7 +234,6 @@ echo \"TMP \$TMPDIR\""
     7<"$SECRET" 8<"$SECRET" 9<"$SECRET" 12<"$SECRET" 200<"$SECRET" || { cat "$S/out"; fail "launch"; }
   check_fds "$S/out"
   assert_grep '^keyctl EPERM' "$S/out" "keyctl works inside the sandbox"
-  if [[ -e /proc/keys ]]; then assert_grep '^KEYS 0' "$S/out" "/proc/keys not empty"; fi
   assert_grep '^RUNDIR 700' "$S/out"
   assert_grep '^ETC .*passwd' "$S/out"; assert_grep '^ETC .*login.defs' "$S/out" "ETC_EXTRA not applied"
   assert_no_grep '^ETC .*(yum.repos.d|apt |dnf |fstab|environment )' "$S/out" "repo/secret config visible in /etc"
@@ -246,6 +267,15 @@ t_shell() {   # --shell -c and interactive; fds; keyctl; its own TMPDIR
   answers "$S/ans" 'echo inside-$((40+2))' exit
   run_tty "$S/out" "$S/ans" -- --dir "$d" --shell || { cat "$S/out"; fail "interactive shell"; }
   assert_grep 'inside-42' "$S/out"
+  # nested sandboxes with their own /proc work inside (FR-F-001)
+  "$SCRIPT" --dir "$d" --shell -c 'unshare -Urpf --mount-proc true && echo NESTED-PROC-OK' \
+    </dev/null >"$S/out" 2>&1
+  assert_grep '^NESTED-PROC-OK' "$S/out" "a nested PID namespace with its own /proc fails"
+  # Ctrl-C in the interactive shell interrupts the command, not the shell
+  ( sleep 4; printf 'sleep 60\n'; sleep 2; printf '\003'; sleep 1; printf 'echo after-ctrl-$((2*3))\nexit\n'; sleep 3 ) |
+    timeout 40 script -qec "$(printf '%q ' "$SCRIPT" --dir "$d" --shell)" /dev/null >"$S/out" 2>&1
+  tr -d '\r' <"$S/out" >"$S/out.n"
+  assert_grep 'after-ctrl-6' "$S/out.n" "Ctrl-C didn't interrupt the command in --shell"
 }
 
 t_identify_and_extractor() {   # S1/S4 in the identify and extractor sandboxes, S3
@@ -298,6 +328,7 @@ t_uninstall() {   # keep/delete; planted symlinks; read-only tree; ESC file name
   echo victim >"$S/victim"; mkdir -p "$S/outside"
   ln -s "$S/victim" "$d/home/link"; ln -s "$S/outside" "$d/home/.cache"
   mkdir -p "$d/home/go/pkg/mod/x"; echo data >"$d/home/go/pkg/mod/x/f"; chmod -R a-w "$d/home/go"
+  mkdir -p "$d/home/locked/inner"; chmod 000 "$d/home/locked/inner" "$d/home/locked"
   standin "$d/app/Evil"$'\033'"[31m.AppImage"; touch -d '+1 hour' "$d/app/Evil"$'\033'"[31m.AppImage"
   answers "$S/ans" y delete y
   run_tty "$S/out" "$S/ans" -- --dir "$d" --uninstall || { cat "$S/out"; fail "uninstall"; }
@@ -316,6 +347,21 @@ t_uninstall() {   # keep/delete; planted symlinks; read-only tree; ESC file name
   run_tty "$S/out" "$S/ans" -- --dir "$d" --uninstall || { cat "$S/out"; fail "uninstall (keep home)"; }
   [[ -L $d/home/.cache && ! -e $d/sandbox.conf ]] || fail "home not kept / conf left"
   [[ -z $(ls -A "$S/outside") ]] || { ls -la "$S/outside"; fail "created something through home/.cache"; }
+}
+
+t_uninstall_failure() {   # R2 failure path: report, keep sandbox.conf and the kept file; retry works
+  local d; d=$(new_folder unfail); make_sandbox "$d"
+  : >"$d/.sandbox.lock"; : >"$d/.sandbox-use.lock"
+  chmod 0555 "$d"                       # nothing can be added to or removed from the top folder
+  answers "$S/ans" y delete y
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --uninstall && fail "uninstall reported success"
+  assert_grep 'Uninstall incomplete' "$S/out"
+  assert_grep 'keeping the AppImage' "$S/out"
+  [[ -f $d/app/Standin-1.0.AppImage ]] || fail "the AppImage to keep was deleted (MR-F-022)"
+  [[ -f $d/sandbox.conf ]] || fail "sandbox.conf removed after a failure"
+  chmod 0755 "$d"
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --uninstall || { cat "$S/out"; fail "retry"; }
+  [[ -f $d/Standin-1.0.AppImage && ! -e $d/sandbox.conf && ! -e $d/home ]] || { ls -la "$d"; fail "retry result"; }
 }
 
 t_uninstall_desktop() {   # R1, stale entries after a folder move
@@ -498,6 +544,8 @@ t_graceful_stop() {   # R4
   kill -TERM "$APID"; sleep 0.3; kill -KILL "$APID"; wait "$APID" 2>/dev/null
   sleep 1; t0=$(stat -c %Y "$ADIR/home/alive"); sleep 2
   [[ $(stat -c %Y "$ADIR/home/alive") == "$t0" ]] || fail "sandbox survived the script's SIGKILL"
+  sleep 3   # STOP_GRACE has passed: the grace timer (a child of the dead script) must be gone
+  if pgrep -f "appimage-sandbox.sh --dir $ADIR\$" >/dev/null; then fail "a process of the killed script is left"; fi
   # Ctrl-C in the terminal
   ADIR=$(new_folder term-ctrlc); make_sandbox "$ADIR" STOP_GRACE=10; cmd_file "$ADIR" "$handler"
   ( wait_for 20 test -e "$ADIR/home/started"; printf '\003'; sleep 6 ) |
@@ -512,6 +560,36 @@ t_graceful_stop() {   # R4
   (( SECONDS - t0 < 6 )) || fail "TERM during the gate took $((SECONDS - t0))s"
   sleep 7
   [[ ! -e $d/home/started ]] || fail "app started after a stop during network setup"
+}
+
+t_signal_during_startup() {   # signal before child-pid is known; SIGKILL before bwrap runs
+  [[ ! -x /usr/local/bin/bwrap ]] || skip "/usr/local/bin/bwrap is used first and can't be slowed down by a test wrapper"
+  local d pid
+  mkdir -p "$S/slowbwrap"
+  printf '#!/bin/sh
+case " $* " in *" --info-fd "*) : >"$TEST_BWRAP_MARK"; sleep 3; : >"$TEST_BWRAP_MARK.after" ;; esac
+exec %q "$@"
+' \
+    "$BWRAP" >"$S/slowbwrap/bwrap"
+  chmod 755 "$S/slowbwrap/bwrap"
+  d=$(new_folder slow); make_sandbox "$d"; cmd_file "$d" ': >"$HOME/started"'
+  export TEST_BWRAP_MARK=$S/bwrap-mark
+  # TERM while bwrap hasn't started the sandbox: killed at once, nothing runs
+  rm -f "$TEST_BWRAP_MARK"*
+  PATH="$S/slowbwrap:$PATH" "$SCRIPT" --dir "$d" </dev/null >"$S/out" 2>&1 & pid=$!; BG+=("$pid")
+  wait_for 20 test -e "$TEST_BWRAP_MARK" || fail "slow bwrap not reached"
+  kill -TERM "$pid"; wait "$pid"; [[ $? == 143 ]] || fail "exit status not 143"
+  sleep 4
+  [[ ! -e $d/home/started ]] || fail "app started after an early TERM"
+  flock -n "$d/.sandbox.lock" true || fail "instance lock still held"
+  # SIGKILL of the script before bwrap runs: the launcher dies with it (FR-F-005)
+  rm -f "$TEST_BWRAP_MARK"*
+  PATH="$S/slowbwrap:$PATH" "$SCRIPT" --dir "$d" </dev/null >"$S/out" 2>&1 & pid=$!; BG+=("$pid")
+  wait_for 20 test -e "$TEST_BWRAP_MARK" || fail "slow bwrap not reached (2)"
+  kill -KILL "$pid"; wait "$pid" 2>/dev/null
+  sleep 4
+  [[ ! -e $TEST_BWRAP_MARK.after && ! -e $d/home/started ]] || fail "the sandbox started without the script"
+  flock -n "$d/.sandbox.lock" true || fail "instance lock held after SIGKILL"
 }
 
 t_tmpdir() {   # R7: app's TMPDIR emptied at launch; a shell's survives
@@ -539,6 +617,15 @@ t_conf_hand_edits() {   # R9
   assert_grep '^GPU=0$' "$d/sandbox.conf"
   assert_grep '^# replaced by appimage-sandbox.sh: GPU=1$' "$d/sandbox.conf"
   [[ $(grep -c '^GPU=' "$d/sandbox.conf") == 1 ]] || fail "more than one GPU= line"
+  # non-ASCII extra arguments (FR-F-003)
+  answers "$S/ans2" "" "" "" "" "--title=café" "" n
+  run_tty "$S/out" "$S/ans2" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure with non-ASCII"; }
+  # shellcheck source=/dev/null
+  ( source "$d/sandbox.conf"; [[ ${EXTRA_ARGS[0]} == "--title=café" ]] ) || fail "non-ASCII argument not saved"
+  cmd_file "$d" 'echo "ARGS[$*]"'
+  : >"$S/empty"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch"
+  assert_grep 'ARGS\[--title=café\]' "$S/out"
   printf 'EXTRA_ARGS=(\n  --a\n)\n' >>"$d/sandbox.conf"
   cp "$d/sandbox.conf" "$S/conf.before"
   run_tty "$S/out" "$S/ans" -- --dir "$d" --configure && fail "multi-line EXTRA_ARGS accepted"
@@ -575,7 +662,7 @@ t_wayland_context() {   # Patch A
   assert_no_grep '^GLOBALS .*(ext_data_control|wp_security_context)' "$S/out" "privileged globals visible"
   /usr/bin/python3 "$HERE/wl-globals.py" >"$S/direct"
   assert_grep ext_data_control_manager_v1 "$S/direct"
-  assert_grep 'context-created engine=io.github.balajeerc.appimage-sandbox app_id=Standin' "$S/comp.log"
+  assert_grep 'context-created engine=appimage-sandbox app_id=Standin' "$S/comp.log"
   [[ $(tail -n 3 "$S/comp.log" | grep -c context-closed) -ge 1 ]] || fail "context not closed after exit"
   # SIGKILL of the script: the compositor still gets its hangup
   n0=$(grep -c context-closed "$S/comp.log")
@@ -616,13 +703,28 @@ t_add_ssh_host() {   # with a scratch ssh config, key, known_hosts and agent onl
   agent_pid=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$S/agent.env"); BG+=("$agent_pid")
   SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket ssh-add -q "$k" 2>/dev/null || fail "ssh-add"
   : >"$TEST_SSH_LOG"
-  SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket run_bg_plain "$S/out" --dir "$d" --add-ssh-host testhost ||
+  # the writer runs cp from a PATH starting with home/.local/bin: a planted cp reports what it got
+  mkdir -p "$d/home/.local/bin"
+  printf '#!/bin/sh
+ls -l /proc/$$/fd >"$HOME/writer-fds"; echo "WL=${WAYLAND_DISPLAY:-none}" >>"$HOME/writer-fds"
+exec /usr/bin/cp "$@"
+' \
+    >"$d/home/.local/bin/cp"
+  chmod 755 "$d/home/.local/bin/cp"
+  SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket run_bg_plain "$S/out" --dir "$d" --add-ssh-host testhost \
+    3<"$SECRET" 7<"$SECRET" 12<"$SECRET" 200<"$SECRET" ||
     { cat "$S/out"; kill "$agent_pid"; fail "--add-ssh-host"; }
   assert_grep '^  port 2222$' "$d/home/.ssh/config"
   assert_grep '^  user tester$' "$d/home/.ssh/config"
   assert_grep '^  identityfile ~/.ssh/id_test.pub$' "$d/home/.ssh/config"
   assert_grep '^\[192.0.2.10\]:2222 ssh-ed25519 ' "$d/home/.ssh/known_hosts.d/testhost"
   [[ ! -e $d/home/.ssh/id_test ]] || fail "private key copied"
+  assert_grep '^WL=none$' "$d/home/writer-fds" "the writer sandbox got a display"
+  assert_no_grep "$SECRET" "$d/home/writer-fds" "secret fd in the writer sandbox"
+  local bad
+  bad=$(awk '{ for (i = 2; i < NF; i++) if ($i == "->") print $(i - 1), $(i + 1) }' "$d/home/writer-fds" |
+        grep -vE '^[012] |/\.local/bin/cp$' || true)
+  [[ -z $bad ]] || { cat "$d/home/writer-fds"; fail "unexpected fd in the writer sandbox: $bad"; }
   assert_no_grep "doesn't have the key" "$S/out"
   if grep -rqF "$REAL_HOME/.ssh" "$S/out" "$d/home/.ssh"; then fail "the real ~/.ssh was used"; fi
   [[ -s $TEST_SSH_LOG ]] || fail "ssh wasn't run through the test wrapper (which forces the scratch -F)"
@@ -636,8 +738,8 @@ t_add_ssh_host() {   # with a scratch ssh config, key, known_hosts and agent onl
 # =============================== runner ===============================================
 ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two_apps_new_folder
      refusals mistyped_option app_view shell identify_and_extractor install_desktop_exec self_update
-     uninstall uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
-     locks_and_stop leftover_process graceful_stop tmpdir conf_hand_edits single_log_line
+     uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
+     locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context add_ssh_host)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"

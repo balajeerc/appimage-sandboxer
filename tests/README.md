@@ -73,6 +73,8 @@ A scenario may only be skipped for these environment limits, and prints why:
 - `crypto_policies`: the system has no `/etc/crypto-policies` openssh file
   (it isn't a Red Hat style system).
 - `isolated_real_pasta`: no pasta binary is available.
+- `signal_during_startup`: a bubblewrap in `/usr/local/bin` is used, which the
+  test can't wrap to slow down sandbox start-up.
 
 Some scenarios adapt instead of skipping, and say so in their output: the
 real-pasta scenario accepts either a working isolated network or a refusal to
@@ -88,7 +90,7 @@ checked on a real desktop:
 - KWin itself: that it accepts the security-context request and hides the
   clipboard-manager protocol (`appimage-sandbox.sh --shell -c 'wayland-info |
   grep -ci data_control'` should print 0), and that copy and paste still work.
-- A real Electron app (e.g. Paseo): start-up with Chromium's own sandbox under
+- A real Electron app: start-up with Chromium's own sandbox under
   the seccomp filter, GPU, its daemon, its self-update, and a graceful stop.
 - Isolated networking with a working pasta: DNS, HTTPS, host 127.0.0.1 out of
   reach, the start gate with a real pasta. (Where `/dev/net/tun` can't be opened,
@@ -99,5 +101,8 @@ checked on a real desktop:
 - The script's inner shell code under dash (Debian/Ubuntu `/bin/sh`) when the
   test machine's `/bin/sh` is bash, and the seccomp tables on aarch64 and for
   32-bit programs (checked by interpretation only).
-- The `--uninstall` path where a deletion fails (can't be provoked without
-  root).
+- The synthetic `/etc/machine-id` when the test machine's own file is empty
+  (the check is then left out, see above).
+- The refusal of a folder writable by a group that has other members, when you
+  belong to no such group (a folder writable by your own private group is
+  tested: it is accepted).
