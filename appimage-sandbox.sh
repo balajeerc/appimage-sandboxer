@@ -4,8 +4,8 @@
 # Install once (e.g. as ~/.local/bin/appimage-sandbox.sh). Then, for each app,
 # make a folder, put its AppImage in it, cd there and run the script:
 #
-#   mkdir -p ~/Software/paseo && cd ~/Software/paseo
-#   mv ~/Downloads/Paseo-*.AppImage .
+#   mkdir -p ~/Apps/myapp && cd ~/Apps/myapp
+#   mv ~/Downloads/MyApp-*.AppImage .
 #   appimage-sandbox.sh                 first run: asks questions, then launches
 #
 #   appimage-sandbox.sh [-- app args]   launch the app of the current folder
@@ -48,7 +48,7 @@
 #
 # The app sees: read-only /usr, a chosen part of /etc and /sys, app/ and home/,
 # a private /tmp and /run, GPU devices and a Wayland socket - nothing else of
-# your filesystem. It can't use the kernel keyring. SECURITY.md has the details.
+# your filesystem. It can't read the kernel keyring. SECURITY.md has the details.
 # Display: the app gets its own Wayland socket that the desktop treats as
 # "sandboxed" (wp_security_context_v1, the mechanism Flatpak uses), not the
 # desktop's own socket. Copy and paste work the normal way (while its window
@@ -296,7 +296,7 @@ only_you_can_write() {   # only_you_can_write PATH
   (( $(getent passwd | awk -F: -v g="$gid" '$4 == g' | wc -l) <= 1 ))  # nobody else's primary group
 }
 [[ $DIR != / && $DIR != "$(cd ~ && pwd -P)" ]] ||
-  die "refusing to use $DIR as an app folder; cd into a folder made for one app (e.g. ~/Software/paseo)"
+  die "refusing to use $DIR as an app folder; cd into a folder made for one app (e.g. ~/Apps/myapp)"
 p=$(dirname "$DIR")
 while [[ $p != / ]]; do
   [[ ! -f $p/sandbox.conf ]] || die "$DIR is inside the sandbox folder $p; use a separate folder"
@@ -351,6 +351,15 @@ take_use_lock() {
   fi
 }
 
+# Is anyone holding .sandbox-use.lock? Every command that takes it keeps it open
+# on fd 8, so look for that instead of taking the lock: taking it, even briefly,
+# could make a launch starting at that moment fail. (/proc/locks doesn't help:
+# it hides locks taken by a process that has exited, like flock(1).)
+use_lock_held() {
+  [[ -e $USE_LOCK ]] || return 1
+  grep -qxF -- "$USE_LOCK" < <(find /proc/[0-9]*/fd/8 -maxdepth 0 -printf '%l\n' 2>/dev/null)
+}
+
 # --- --stop: stop the running app ---------------------------------------------------------
 if [[ $MODE == stop ]]; then
   [[ -e $INSTANCE_LOCK ]] || { echo "$LABEL is not running"; exit 0; }
@@ -369,9 +378,8 @@ if [[ $MODE == stop ]]; then
     flock -w 5 9 || die "couldn't stop $LABEL (process $pid)"
     echo "Stopped (forced)."
   fi
-  if [[ -e $USE_LOCK ]]; then
-    exec 8<"$USE_LOCK"
-    flock -x -n 8 || echo "Note: --shell sessions (or other commands) are still open in this sandbox; they were left running."
+  if use_lock_held; then
+    echo "Note: --shell sessions (or other commands) are still open in this sandbox; they were left running."
   fi
   exit 0
 fi
@@ -430,9 +438,10 @@ write_conf() {
       [[ -n ${done_keys[$k]-} ]] || conf_line "$k"
     done
   } >"$tmp"
-  for k in "${MANAGED_KEYS[@]}"; do want+=$(conf_line "$k")$'\n'; done
+  # Both sides in the C locale, so non-ASCII values are quoted the same way.
+  want=$(export LC_ALL=C; for k in "${MANAGED_KEYS[@]}"; do conf_line "$k"; done)$'\n'
   # shellcheck disable=SC2016  # expanded by the checking shell
-  got=$(env -i /bin/bash --noprofile --norc -c "$(declare -f conf_line)"'
+  got=$(env -i LC_ALL=C /bin/bash --noprofile --norc -c "$(declare -f conf_line)"'
         source "$1" >/dev/null 2>&1; shift; for k in "$@"; do conf_line "$k"; done' \
         _ "$tmp" "${MANAGED_KEYS[@]}" 2>/dev/null)$'\n' || true
   if ! /bin/bash -n "$tmp" 2>/dev/null; then
@@ -581,9 +590,10 @@ check_bwrap() {
   fi
 }
 # --- --uninstall: remove this folder's sandbox -------------------------------------------
-make_deletable() {   # read-only folders (e.g. Go's module cache) would stop rm -rf
+make_deletable() {   # read-only or unreadable folders (e.g. Go's module cache) would stop rm -rf
   if [[ -d $1 && ! -L $1 ]]; then
-    find "$1" -type d ! -perm -u=wx -exec chmod u+wx -- {} + 2>/dev/null || true
+    # one at a time, before find goes into it: a mode-000 folder can then be entered
+    find "$1" -type d ! -perm -u=rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
   fi
 }
 if [[ $MODE == remove ]]; then
@@ -631,10 +641,12 @@ if [[ $MODE == remove ]]; then
     base=$(printf '%s' "${keep_file##*/}" | LC_ALL=C tr -c 'A-Za-z0-9._+-' '_')
     stem=${base%.*}; ext=${base##*.}; kept=$DIR/$base; n=1
     while [[ -e $kept || -L $kept ]]; do kept="$DIR/$stem-$n.$ext"; n=$((n + 1)); done
-    mv -- "$keep_file" "$kept" || { failed+=("keeping the AppImage"); kept=""; }
+    mv -T -- "$keep_file" "$kept" || { failed+=("keeping the AppImage (app/ was left as it is)"); kept=""; keep=2; }
   fi
-  make_deletable "$APP_DIR"
-  rm -rf -- "$APP_DIR" || failed+=("app/")
+  if [[ $keep != 2 ]]; then                  # never delete the file you chose to keep
+    make_deletable "$APP_DIR"
+    rm -rf -- "$APP_DIR" || failed+=("app/")
+  fi
   if [[ $del_home == 1 ]]; then
     make_deletable "$SBX_HOME"
     rm -rf -- "$SBX_HOME" || failed+=("home/")
@@ -729,12 +741,15 @@ n=$(stat -c %s -- "$SECCOMP_BPF")
 # the rest into the sandbox), resets signal handling to defaults, and then runs
 # bwrap. --ignore-stop-signals: bwrap ignores INT/QUIT/TERM/HUP (the script
 # decides when the sandbox ends; see on_signal). --setsid: no terminal signals.
+# --parent=PID: it gets killed if the script dies before bwrap has started.
 SPAWN='
 import os, signal, sys
 a = sys.argv[1:]
-keep, setsid, ignore = set(), False, False
+keep, setsid, ignore, parent = set(), False, False, None
 while a and a[0].startswith("--"):
-    if a[0].startswith("--keep="):
+    if a[0].startswith("--parent="):
+        parent = int(a[0][9:])
+    elif a[0].startswith("--keep="):
         keep = {int(x) for x in a[0][7:].split(",") if x}
     elif a[0] == "--setsid":
         setsid = True
@@ -754,6 +769,15 @@ if ignore:
         signal.signal(s, signal.SIG_IGN)
 if setsid:
     os.setsid()
+# Die with the script (bwrap sets this itself, but only once it runs). With
+# --parent: if the script is already gone, start nothing.
+try:
+    import ctypes
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)   # PR_SET_PDEATHSIG
+except (OSError, AttributeError):
+    pass
+if parent is not None and os.getppid() != parent:
+    sys.exit(1)
 for fd in [int(f) for f in os.listdir("/proc/self/fd")]:
     if fd > 2 and fd not in keep:
         try:
@@ -904,9 +928,10 @@ add_display() {
     CLEANUP+=("$d")
     mkfifo "$d/close"
     exec 6<>"$d/close"
+    # KWin requires a non-empty engine name and app id.
     id=$(printf '%s' "${APP_ID:-$FOLDER_NAME}" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | head -c 100)
     err=$("$PYTHON" -I -c "$WL_CONTEXT" "$real" "$d/wayland" "$d/close" \
-            io.github.balajeerc.appimage-sandbox "${id:-app}" "$(basename "$d")" 2>&1 </dev/null 6>&- 8>&- 9>&-) || rc=$?
+            appimage-sandbox "${id:-app}" "$(basename "$d")" 2>&1 </dev/null 6>&- 8>&- 9>&-) || rc=$?
     if (( rc != 0 )); then
       exec 6>&-
       err=$(printf '%s' "$err" | tail -n 1 | LC_ALL=C tr -c '[:print:]' ' ' | head -c 300)
@@ -983,13 +1008,6 @@ etc_args() {   # etc_args ARRAY-NAME: appends the sandbox's /etc to that array
     _to+=(--ro-bind "$mid" /etc/machine-id)
   fi
 }
-keyring_masks() {   # keyring_masks ARRAY-NAME: /proc/keys lists key descriptions; hide it
-  local -n _km=$1
-  local k
-  for k in /proc/keys /proc/key-users; do
-    if [[ -e $k ]]; then _km+=(--ro-bind "$WORK/empty" "$k"); fi
-  done
-}
 # A user-owned, read-only copy of FILE (ssh refuses root-owned Include files,
 # and root's files show up as owned by "nobody" inside). Updated atomically:
 # other running sandboxes use the same copy.
@@ -1025,7 +1043,6 @@ build_args() {
     --dev /dev
     --tmpfs /dev/shm
   )
-  keyring_masks args
   etc_args args                        # a chosen part of /etc, not all of it
   args+=(
     # /sys: only the device information programs need (the set Flatpak shares),
@@ -1193,7 +1210,6 @@ identify_dropped() {
     if [[ -L $d ]]; then a+=(--symlink "$(readlink "$d")" "$d")
     elif [[ -d $d ]]; then a+=(--ro-bind "$d" "$d"); fi
   done
-  keyring_masks a
   etc_args a
   a+=(--remount-ro /etc)
   errf=$(mktemp "$WORK/identify.XXXXXX")
@@ -1304,12 +1320,12 @@ run_in_sandbox() {   # run_in_sandbox CMD...   -> the command's exit status
       die "network isolation needs pasta: sudo apt install passt (or choose a shared network with --configure)"
     exec {go}< <(net_helper "$d")
     NET_HELPER_PID=$!
-    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --keep=3,4,5 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
+    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --parent=$$ --keep=3,4,5 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
       -- "${start[@]}" --wait-network 4 -- "$@" 0<&0 3>"$INFO_FILE" 4<&"$go" 5<"$SECCOMP_BPF" &
     BWRAP_PID=$!
     exec {go}<&-
   else
-    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --keep=3,5 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
+    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --parent=$$ --keep=3,5 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
       -- "${start[@]}" -- "$@" 0<&0 3>"$INFO_FILE" 5<"$SECCOMP_BPF" &
     BWRAP_PID=$!
   fi
@@ -1382,7 +1398,7 @@ add_ssh_host() {   # add_ssh_host HOST
   local -A cfg=() def=()
   local copied=() pubs=() warn=() hint=()
   [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] ||
-    die "--add-ssh-host: '$(printable "$host")' isn't a plain host name or ssh alias (like br1-devbox or example.com)"
+    die "--add-ssh-host: '$(printable "$host")' isn't a plain host name or ssh alias (like myserver or example.com)"
   command -v ssh >/dev/null || die "ssh is not installed on this computer"
 
   # What ssh would use for HOST with your config, and with no config at all:
@@ -1549,13 +1565,19 @@ for f in "${dropped[@]}"; do
     rejected+=("$(printable "$(basename "$f")") (${R_ID:-unrecognised})")
   fi
 done
-# Accept = move into app/. Touched first, while still in this folder (which the
-# app can't write): the newest file in app/ is the one that runs.
+# Accept = move into app/. The newest file in app/ is the one that runs, so the
+# newest of the dropped ones (by date; same date: by version-aware name order) is
+# touched first, while still in this folder (which the app can't write). The
+# move names its destination explicitly (-T): a name the app planted in app/ is
+# replaced, never followed.
 accept_dropped() {
-  local f
+  local f newest=""
+  (( ${#accepted[@]} > 0 )) || return 0
+  newest=$(for f in "${accepted[@]}"; do printf '%s\t%s\n' "$(stat -c %Y -- "$f")" "$f"; done |
+           sort -t $'\t' -k1,1n -k2,2V | tail -n 1 | cut -f2-)
+  touch -- "$newest"
   for f in "${accepted[@]}"; do
-    touch -- "$f"
-    mv -f -- "$f" "$APP_DIR/"
+    mv -fT -- "$f" "$APP_DIR/${f##*/}"
     echo "sandbox: added $(printable "$(basename "$f")") to app/ (same app: $APP_ID)" >&2
   done
 }
