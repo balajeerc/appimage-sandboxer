@@ -76,7 +76,8 @@ APP_ID=""               # which app this folder belongs to (set automatically)
 NAME=""                 # menu / notification name (default: from the AppImage)
 CATEGORIES=""           # menu categories, e.g. "Development;" (default: from the AppImage)
 SSH_AGENT=0             # 1 = forward your ssh-agent socket (app can USE loaded keys)
-AUDIO=0                 # 1 = PipeWire/PulseAudio sockets (playback AND microphone)
+AUDIO=0                 # 1 = PipeWire/PulseAudio sockets (playback AND microphone; with
+                        #     PipeWire also camera and screen-sharing streams)
 GPU=1                   # 1 = GPU acceleration (/dev/dri, NVIDIA devices)
 NETWORK=isolated        # isolated = own network, internet only (needs pasta) | shared = this computer's
 WAYLAND_UNRESTRICTED=0  # 1 = give the app the desktop's own Wayland socket (it may then use
@@ -91,6 +92,16 @@ STOP_GRACE=10           # seconds between "please quit" (TERM) and kill when sto
 # Setup's KWin version check runs kwin_wayland only from under this folder. Only
 # the test harness changes it (environment); readonly, so sandbox.conf can't.
 readonly KWIN_TRUSTED_PREFIX=${APPIMAGE_SANDBOX_TEST_KWIN_PREFIX:-/usr/}
+# Time limit (seconds) for the short helper sandboxes: identifying an AppImage,
+# reading its menu data, writing the ssh files. A file that hangs there must not
+# hang every launch. The test harness may only make it shorter (a helper that
+# runs out of time just counts as failed); readonly, so sandbox.conf can't.
+HELPER_LIMIT=120
+if [[ ${APPIMAGE_SANDBOX_TEST_HELPER_LIMIT:-} =~ ^[0-9]{1,3}$ ]] &&
+   (( 10#$APPIMAGE_SANDBOX_TEST_HELPER_LIMIT >= 1 && 10#$APPIMAGE_SANDBOX_TEST_HELPER_LIMIT < HELPER_LIMIT )); then
+  HELPER_LIMIT=$((10#$APPIMAGE_SANDBOX_TEST_HELPER_LIMIT))
+fi
+readonly HELPER_LIMIT
 DEFAULT_STOP_GRACE=$STOP_GRACE
 # The keys write_conf manages; every other line of sandbox.conf is kept as written.
 MANAGED_KEYS=(APP_ID NAME SSH_AGENT AUDIO GPU NETWORK EXTRA_ARGS BWRAP_ALLOW_BACKPORT)
@@ -102,6 +113,7 @@ ME="$(basename "$SELF")"
 MODE=run
 DIR_ARG=""
 ADD_HOST=""
+AFTER_DASHES=0          # 1 = the app's arguments were given after "--"
 while (( $# )); do
   case "$1" in
     --dir)               [[ $# -ge 2 ]] || { echo "$ME: --dir needs a folder" >&2; exit 2; }
@@ -117,7 +129,7 @@ while (( $# )); do
                          MODE=addssh; ADD_HOST=$2; shift 2 ;;
     --add-ssh-host=*)    MODE=addssh; ADD_HOST=${1#--add-ssh-host=}; shift ;;
     -h|--help)           awk 'NR > 1 && !/^#/ {exit} NR > 1' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    --)                  shift; break ;;
+    --)                  AFTER_DASHES=1; shift; break ;;
     -*)                  printf '%s: unknown option %q; to pass options to the app, put them after --\n' "$ME" "$1" >&2
                          exit 2 ;;
     *)                   break ;;          # everything else is passed to the app
@@ -126,7 +138,8 @@ done
 
 # Common slip: "appimage-sandbox.sh Foo.AppImage". The AppImage is found
 # automatically, and anything given here would be passed to the app itself.
-if [[ $MODE == run && $# -gt 0 && ${1,,} == *.appimage ]]; then
+# Arguments after "--" are the app's, exactly as given.
+if [[ $MODE == run && $AFTER_DASHES == 0 && $# -gt 0 && ${1,,} == *.appimage ]]; then
   echo "sandbox: ignoring '$1': the AppImage is picked up from the folder automatically (arguments are passed to the app)" >&2
   shift
 fi
@@ -315,6 +328,10 @@ if [[ -f $CONF ]]; then
   source "$CONF"
 fi
 LABEL="${NAME:-$FOLDER_NAME}"
+if [[ $NETWORK != isolated && $NETWORK != shared ]]; then
+  notify "NETWORK='$(printable "$NETWORK")' in sandbox.conf is neither isolated nor shared; using isolated"
+  NETWORK=isolated
+fi
 if [[ ! $STOP_GRACE =~ ^[0-9]{1,3}$ ]]; then
   notify "STOP_GRACE='$(printable "$STOP_GRACE")' in sandbox.conf isn't a number of seconds (0-999); using $DEFAULT_STOP_GRACE"
   STOP_GRACE=$DEFAULT_STOP_GRACE
@@ -477,6 +494,7 @@ run_setup() {   # $1 = suggested name
   ask_yn SSH_AGENT "   Forward your ssh-agent?"
   echo
   echo "3. Audio: sound output AND microphone access (PipeWire / PulseAudio)."
+  echo "   Through PipeWire the app can also see camera and screen-sharing streams."
   ask_yn AUDIO "   Allow audio?"
   echo
   echo "4. GPU acceleration: smoother graphics; exposes the GPU driver to the app."
@@ -773,10 +791,13 @@ n=$(stat -c %s -- "$SECCOMP_BPF")
 # bwrap. --ignore-stop-signals: bwrap ignores INT/QUIT/TERM/HUP (the script
 # decides when the sandbox ends; see on_signal). --setsid: no terminal signals.
 # --parent=PID: it gets killed if the script dies before bwrap has started.
+# --alarm=SECONDS: a time limit. The alarm survives exec: when it fires, the
+# kernel ends bwrap (SIGALRM, default action), and bwrap --die-with-parent takes
+# the whole sandbox with it.
 SPAWN='
 import os, signal, sys
 a = sys.argv[1:]
-keep, setsid, ignore, parent = set(), False, False, None
+keep, setsid, ignore, parent, alarm = set(), False, False, None, 0
 while a and a[0].startswith("--"):
     if a[0].startswith("--parent="):
         parent = int(a[0][9:])
@@ -786,6 +807,8 @@ while a and a[0].startswith("--"):
         setsid = True
     elif a[0] == "--ignore-stop-signals":
         ignore = True
+    elif a[0].startswith("--alarm="):
+        alarm = int(a[0][8:])
     a = a[1:]
 for s in range(1, signal.NSIG):
     if s in (signal.SIGKILL, signal.SIGSTOP):
@@ -815,10 +838,14 @@ for fd in [int(f) for f in os.listdir("/proc/self/fd")]:
             os.close(fd)
         except OSError:
             pass
+if alarm:
+    signal.alarm(alarm)
 os.execv(a[0], a)
 '
+# The short helper sandboxes (never the app or --shell) run through this, with
+# the HELPER_LIMIT time limit. Exit status 142 (128 + SIGALRM) = it ran out of time.
 spawn_bwrap() {   # spawn_bwrap BWRAP-ARGS... -- CMD...   (foreground, seccomp on fd 5)
-  "$PYTHON" -I -S -c "$SPAWN" --keep=5 "$BWRAP" --seccomp 5 "$@" 5<"$SECCOMP_BPF"
+  "$PYTHON" -I -S -c "$SPAWN" --alarm="$HELPER_LIMIT" --keep=5 "$BWRAP" --seccomp 5 "$@" 5<"$SECCOMP_BPF"
 }
 
 # Runs INSIDE the sandbox, first thing: resets signal handling (bwrap ignores
@@ -892,27 +919,31 @@ def send(obj, opcode, payload=b"", fds=()):
     sent = s.sendmsg([data], anc)
     if sent < len(data):
         s.sendall(data[sent:])
+def events(callback=None, on_global=None):
+    # handles the complete messages in buf; True once the callback has fired
+    global buf
+    while len(buf) >= 8:
+        obj, word = struct.unpack_from("=II", buf)
+        size, opcode = word >> 16, word & 0xffff
+        if size < 8:
+            sys.exit("unreadable reply from the compositor")
+        if len(buf) < size:
+            break
+        body, buf = buf[8:size], buf[size:]
+        if obj == 1 and opcode == 0:                          # wl_display.error
+            n = struct.unpack_from("=I", body, 8)[0]
+            sys.exit("the compositor refused: " + body[12:12 + n - 1].decode(errors="replace"))
+        if callback and obj == callback and opcode == 0:      # wl_callback.done
+            return True
+        if obj == 2 and opcode == 0 and on_global:            # wl_registry.global
+            n = struct.unpack_from("=I", body, 4)[0]
+            on_global(struct.unpack_from("=I", body)[0], body[8:8 + n - 1].decode(errors="replace"))
+    return False
 def roundtrip(callback, on_global=None):
     # wl_display.sync, then handle events until its callback fires
     global buf
     send(1, 0, struct.pack("=I", callback))
-    while True:
-        while len(buf) >= 8:
-            obj, word = struct.unpack_from("=II", buf)
-            size, opcode = word >> 16, word & 0xffff
-            if size < 8:
-                sys.exit("unreadable reply from the compositor")
-            if len(buf) < size:
-                break
-            body, buf = buf[8:size], buf[size:]
-            if obj == 1 and opcode == 0:                      # wl_display.error
-                n = struct.unpack_from("=I", body, 8)[0]
-                sys.exit("the compositor refused: " + body[12:12 + n - 1].decode(errors="replace"))
-            if obj == callback and opcode == 0:               # wl_callback.done
-                return
-            if obj == 2 and opcode == 0 and on_global:        # wl_registry.global
-                n = struct.unpack_from("=I", body, 4)[0]
-                on_global(struct.unpack_from("=I", body)[0], body[8:8 + n - 1].decode(errors="replace"))
+    while not events(callback, on_global):
         chunk = s.recv(65536)
         if not chunk:
             sys.exit("the compositor closed the connection")
@@ -937,6 +968,19 @@ try:
     send(5, 4)                                                # commit
     roundtrip(6)                                              # a refusal arrives as wl_display.error before this returns
 except OSError as e:
+    # A compositor that refuses sends wl_display.error and hangs up, maybe while
+    # the requests above are still being sent (broken pipe). Report its refusal
+    # if it has arrived: it is read before the hangup.
+    try:
+        s.settimeout(2)
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError:
+        pass
+    events()
     sys.exit(f"could not talk to the compositor: {e}")
 '
 
@@ -959,10 +1003,14 @@ add_display() {
     CLEANUP+=("$d")
     mkfifo "$d/close"
     exec 6<>"$d/close"
-    # KWin requires a non-empty engine name and app id.
-    id=$(printf '%s' "${APP_ID:-$FOLDER_NAME}" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | head -c 100)
+    # KWin requires a non-empty engine name and app id. The app id is never a
+    # name the AppImage chose (APP_ID is one): KWin before 6.8 looks it up as a
+    # desktop-entry name and lets the client use the privileged protocols that
+    # entry asks for (X-KDE-Wayland-Interfaces: fake input, screen capture ...).
+    # A fixed prefix plus a hash of the folder path names no desktop entry.
+    id="appimage-sandbox.$(printf '%s' "$DIR" | sha256sum | cut -c1-16)"
     err=$("$PYTHON" -I -c "$WL_CONTEXT" "$real" "$d/wayland" "$d/close" \
-            appimage-sandbox "${id:-app}" "$(basename "$d")" 2>&1 </dev/null 6>&- 8>&- 9>&-) || rc=$?
+            appimage-sandbox "$id" "$(basename "$d")" 2>&1 </dev/null 6>&- 8>&- 9>&-) || rc=$?
     if (( rc != 0 )); then
       exec 6>&-
       err=$(printf '%s' "$err" | tail -n 1 | LC_ALL=C tr -c '[:print:]' ' ' | head -c 300)
@@ -999,7 +1047,7 @@ ETC_ALLOW=(
   resolv.conf
   localtime timezone locale.conf default/locale locale.alias
   ld.so.cache ld.so.conf ld.so.conf.d
-  ssl pki ca-certificates ca-certificates.conf crypto-policies gnutls
+  ssl pki/tls pki/ca-trust pki/java ca-certificates ca-certificates.conf crypto-policies gnutls
   fonts alternatives os-release lsb-release debian_version mtab
   mime.types mailcap magic magic.mime xdg terminfo
   bash.bashrc bashrc inputrc nanorc vimrc vim
@@ -1066,7 +1114,7 @@ build_args() {
   done
   args+=(
     --tmpfs /tmp
-    --tmpfs /var --dir /var/tmp
+    --tmpfs /var --dir /var/tmp --symlink ../run /var/run
     --tmpfs /run --perms 0700 --dir "$RUNDIR"
     --bind "$SBX_HOME" "$HOME"         # the only writable host locations
     --bind "$APP_DIR"  "$APP_IN"
@@ -1230,8 +1278,9 @@ same_app() {   # does the last identified AppImage (R_*) belong to this folder's
 
 # A newly dropped AppImage isn't trusted to belong here yet: inspect it in a
 # throwaway sandbox with no network, no home and nothing persistent.
+# R_TIMEOUT=1: it didn't finish within HELPER_LIMIT seconds (then left alone).
 identify_dropped() {
-  local f=$1 d out errf a=()
+  local f=$1 d out errf a=() rc=0
   chmod u+x -- "$f"     # your own download, in your own folder
   a=(--unshare-all --die-with-parent --new-session --clearenv
      --ro-bind /usr /usr --proc /proc --dev /dev --tmpfs /tmp
@@ -1244,10 +1293,12 @@ identify_dropped() {
   etc_args a
   a+=(--remount-ro /etc)
   errf=$(mktemp "$WORK/identify.XXXXXX")
-  out=$(spawn_bwrap "${a[@]}" -- /bin/sh -c "$ID_SNIPPET" sh /tmp/candidate.AppImage </dev/null 2>"$errf" | head -c 4096) || true
+  out=$(spawn_bwrap "${a[@]}" -- /bin/sh -c "$ID_SNIPPET" sh /tmp/candidate.AppImage </dev/null 2>"$errf" | head -c 4096) || rc=$?
   # Keep a short, printable excerpt of any error to explain a failed lookup.
   R_ERR=$(head -c 300 -- "$errf" | LC_ALL=C tr -c '[:print:]' ' ' | tr -s ' ')
   rm -f -- "$errf"
+  R_TIMEOUT=0
+  if (( rc == 128 + 14 )); then R_TIMEOUT=1; fi        # SIGALRM: HELPER_LIMIT ran out
   parse_identity "$out" "$(basename "$f")"
   [[ $R_ID != file:* ]] || R_ERR=${R_ERR:-no .desktop file found inside}
 }
@@ -1573,7 +1624,7 @@ if [[ -z $APP_ID && -n $(newest_installed) ]]; then
 fi
 
 # New downloads dropped into the folder: same app -> update, other app -> refuse.
-dropped=(); accepted=(); rejected=(); seen=(); ID_NOTE=""
+dropped=(); accepted=(); rejected=(); seen=(); hung=(); ID_NOTE=""
 shopt -s nullglob nocaseglob
 for f in "$DIR"/*.appimage; do
   if [[ -f $f && ! -L $f ]]; then dropped+=("$f"); fi
@@ -1581,6 +1632,10 @@ done
 shopt -u nullglob nocaseglob
 for f in "${dropped[@]}"; do
   identify_dropped "$f"
+  if (( R_TIMEOUT )); then
+    hung+=("$(printable "$(basename "$f")")")
+    continue
+  fi
   seen+=("$(printable "$(basename "$f")") (${R_ID:-unrecognised})")
   if [[ -z $APP_ID && -n $R_ID ]]; then
     APP_ID=$R_ID; SUGGESTED_NAME=$R_NAME
@@ -1596,6 +1651,9 @@ for f in "${dropped[@]}"; do
     rejected+=("$(printable "$(basename "$f")") (${R_ID:-unrecognised})")
   fi
 done
+for r in "${hung[@]}"; do
+  notify "left $r where it is: it didn't finish identifying itself within $HELPER_LIMIT seconds (it runs in a throwaway sandbox for that). Remove it, or download it again."
+done
 # Accept = move into app/. The newest file in app/ is the one that runs, so the
 # newest of the dropped ones (by date; same date: by version-aware name order) is
 # touched first, while still in this folder (which the app can't write). The
@@ -1610,7 +1668,19 @@ accept_dropped() {
     elif (( m == best )); then ties+=("$f"); fi
   done
   newest=$(printf '%s\0' "${ties[@]}" | sort -zV | tail -z -n 1 | tr -d '\0')
-  touch -c -- "$newest"
+  # It must also be newer than everything already in app/, even a file dated in
+  # the future (app/ is app-writable; only the dates are read there).
+  best=0
+  shopt -s nullglob nocaseglob
+  for f in "$APP_DIR"/*.appimage; do
+    [[ -f $f && ! -L $f ]] || continue
+    m=$(stat -c %Y -- "$f" 2>/dev/null) || continue
+    if (( m > best )); then best=$m; fi
+  done
+  shopt -u nullglob nocaseglob
+  if (( best < $(date +%s) )) || ! touch -c -d "@$((best + 1))" -- "$newest" 2>/dev/null; then
+    touch -c -- "$newest"
+  fi
   for f in "${accepted[@]}"; do
     if ! mv -fT -- "$f" "$APP_DIR/${f##*/}" 2>/dev/null; then
       notify "couldn't move $(printable "${f##*/}") into app/: something with that name is in the way there (app/$(printable "${f##*/}")). Remove it, then start again; starting the version already installed."
@@ -1626,7 +1696,10 @@ if [[ ! -f $CONF ]]; then
     list=$(printf '%s, ' "${seen[@]}")
     die "found AppImages of more than one app here: ${list%, }. One app per folder: move the others to their own folders."
   fi
-  [[ -n $APP_ID ]] || die "no AppImage in $DIR. cd into the app's folder (or use --dir), with its .AppImage in it."
+  if [[ -z $APP_ID ]]; then
+    (( ${#hung[@]} == 0 )) || die "couldn't identify the AppImage here (see above); nothing set up"
+    die "no AppImage in $DIR. cd into the app's folder (or use --dir), with its .AppImage in it."
+  fi
   [[ $INTERACTIVE == 1 ]] || die "not set up yet: run $ME once in a terminal in $DIR to answer the setup questions"
   echo
   echo "New sandbox"
@@ -1682,6 +1755,9 @@ fi
 # --- --shell ------------------------------------------------------------------------------
 if [[ $MODE == shell ]]; then
   add_display
+  # Commands you type here are the system's: home/.local/bin (app-writable)
+  # comes last. (The app's own PATH, set in build_args, is unchanged.)
+  args+=(--setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin")
   # --noprofile --norc: home/ is app-writable, so its dotfiles are never run.
   if [[ $# -eq 0 && -t 0 && -t 1 ]]; then
     if [[ -x /usr/bin/script ]]; then

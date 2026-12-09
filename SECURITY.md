@@ -41,12 +41,12 @@ compositor.
 | Path | Contents |
 |---|---|
 | `/usr` (and `/bin`, `/lib` ...) | the host's, read-only. This includes `/usr/local`. |
-| `/etc` | an empty read-only folder with only an allow-list of entries (users and groups, name resolution, certificates, fonts, time zone, locale, linker cache, ssh and git config, graphics and audio config ...). Nothing likely to hold secrets (package repository config, `environment`, `fstab`, `netrc`, `profile.d`, ...). More per app with `ETC_EXTRA=( ... )` in `sandbox.conf`; absolute paths and `..` are ignored. |
+| `/etc` | an empty read-only folder with only an allow-list of entries (users and groups, name resolution, certificates, fonts, time zone, locale, linker cache, ssh and git config, graphics and audio config ...). Nothing likely to hold secrets (package repository config, `environment`, `fstab`, `netrc`, `profile.d`, ...). Of `/etc/pki` only the certificate parts (`tls`, `ca-trust`, `java`): on Red Hat style systems the rest can hold other material, such as subscription entitlement keys. More per app with `ETC_EXTRA=( ... )` in `sandbox.conf`; absolute paths and `..` are ignored. |
 | `/etc/machine-id` | not the host's: a stable ID derived from it and the app folder's path |
 | `/sys` | read-only, only `block`, `bus`, `class`, `dev`, `devices` (what device detection and the GPU need) |
 | `/proc` | the sandbox's own PID namespace. `/proc/keys` still lists the names (descriptions) of keys in your keyrings; their contents can't be read (see section 4). |
 | `/dev` | a minimal set; plus `/dev/dri` and NVIDIA devices if GPU access is on |
-| `/tmp`, `/var`, `/run` | empty, private, in memory. The runtime folder (`XDG_RUNTIME_DIR`) is mode 0700. |
+| `/tmp`, `/var`, `/run` | empty, private, in memory (`/var/run` is the usual link to `/run`). The runtime folder (`XDG_RUNTIME_DIR`) is mode 0700. |
 | `$HOME` | the app folder's `home/`, writable |
 | `/opt/app` | the app folder's `app/`, writable (self-updates replace the AppImage there) |
 
@@ -69,8 +69,12 @@ Nothing else of your home folder or file system is visible.
   the script (parent-death signal). For the app and `--shell` it also checks
   that the script is still there before starting bwrap, so those sandboxes can't
   start without it. The short helper sandboxes (identifying an AppImage, reading
-  its menu data, `--add-ssh-host`) only get the death signal and end on their
-  own.
+  its menu data, `--add-ssh-host`) get the death signal and a **time limit** of
+  120 seconds: when it runs out, the kernel ends bubblewrap, and the sandbox
+  ends with it. A dropped AppImage that doesn't finish being identified in time
+  is left where it is (with a notice), and the launch goes on. A TERM to the
+  script while such a helper runs takes effect when the helper has ended, so at
+  most after that limit; Ctrl-C in the terminal ends it at once.
 - **Kernel keyring**: a seccomp filter makes `keyctl`, `add_key` and
   `request_key` fail with EPERM. It covers 64-bit, x32 and 32-bit (compat)
   calls. Without it the sandbox would share your session keyring, and keys there
@@ -100,17 +104,27 @@ Nothing else of your home folder or file system is visible.
   mechanism Flatpak uses). The compositor treats clients on it as sandboxed and
   decides which privileged protocols to hide from them; that depends on the
   compositor and its version. That socket goes away when the script exits.
+- **The app id given for that socket is the script's own**: `appimage-sandbox.`
+  followed by a hash of the app folder's path, never a name the AppImage chose
+  (such as the name of its embedded desktop file). KWin before 6.8 looks the id
+  up as the name of a desktop entry and lets the client use the privileged
+  protocols that entry lists under `X-KDE-Wayland-Interfaces`: fake input
+  (typing and clicking as you, as good as running commands outside the
+  sandbox), screencasting, window management and others. An AppImage could
+  otherwise name itself after such an entry on your computer (a screenshot tool,
+  a remote-desktop service ...). The script's id names no desktop entry, so on
+  KWin 6.6 and 6.7 the app gets none of those protocols. This was checked in
+  KWin's source, not on a running KWin. KWin 6.8 and newer refuse them to every
+  sandboxed client, whatever its id.
 - **The clipboard depends on the KWin version.** KWin 6.8 and newer hide the
   clipboard-manager protocol (`ext_data_control_manager_v1`: read and replace
   the clipboard at any time, without focus) from sandboxed clients. KWin before
   6.8 still offers it through the restricted socket, so there the app *can* read
-  and replace the clipboard at any time. What older versions still hide was
-  checked only for one thing: on a KWin 6.6 desktop the restricted socket hid
-  the security-context manager (so the app can't make sockets of its own), and
-  KWin 6.7.0's source refuses `wp_security_context_manager_v1` to clients with a
-  security-context app id. Which other privileged protocols (window management,
-  fake input, screencasting ...) are hidden depends on the version. To see what
-  the app is offered: `appimage-sandbox.sh --shell -c wayland-info` (if
+  and replace the clipboard at any time. Apart from the clipboard manager,
+  KWin 6.6 and 6.7 hide from it the security-context manager (so the app can't
+  make sockets of its own: seen on a KWin 6.6 desktop, and in KWin 6.7.0's
+  source) and the privileged protocols that are granted through a desktop
+  entry (see the app id above). To see what the app is offered: `appimage-sandbox.sh --shell -c wayland-info` (if
   `wayland-info` is installed). In a KDE session, first-run setup and
   `--configure` read the version from `kwin_wayland --version` (only a
   `kwin_wayland` that resolves to a file under `/usr`, with a 5 s limit) and warn
@@ -143,6 +157,8 @@ Nothing else of your home folder or file system is visible.
   commands outside the sandbox. A D-Bus bus listening on an abstract socket
   would also let it start programs outside the sandbox. Use shared only for apps
   that need it.
+- `NETWORK` in `sandbox.conf` must be `isolated` or `shared`. Anything else (a
+  typo) is reported and treated as `isolated`.
 
 ## 7. Optional host services (asked during setup, off by default)
 
@@ -150,6 +166,9 @@ Nothing else of your home folder or file system is visible.
   it runs. It can also add keys to and remove keys from the agent (the agent
   protocol allows it). Private key files are never copied.
 - **Audio**: PipeWire/PulseAudio sockets. That means playback *and* microphone.
+  A client on the PipeWire socket can also see the other streams that pass
+  through PipeWire: cameras, and screen-sharing streams (for example while
+  another app shares your screen).
 - **GPU**: the GPU device nodes, and with them the graphics driver's kernel
   attack surface.
 
@@ -160,7 +179,8 @@ them as hostile:
 
 - **Nothing from the app folder is ever executed on the host.** A newly dropped
   AppImage is identified inside a throwaway sandbox (no network, no home, nothing
-  persistent, the same seccomp filter, the same allow-listed `/etc`).
+  persistent, the same seccomp filter, the same allow-listed `/etc`, and a time
+  limit, see section 4).
 - Menu name, categories and icon are extracted inside the sandbox. They come
   out only as data on stdout and are validated on the host: character
   allow-lists, size caps, a PNG signature check, a restricted SVG check. The
@@ -177,7 +197,9 @@ them as hostile:
 - Accepted AppImages are moved with an explicit destination name: a name the
   app planted in `app/` (even a symlink) is replaced, never followed. The newest
   of the dropped files (by date; same date: by version-aware name order) is
-  timestamped first, while still in the top folder, so it is the one that runs.
+  timestamped first, while still in the top folder, so it is the one that runs:
+  with the current time, or one second after the newest file in `app/` if that
+  is dated in the future (only the dates of files in `app/` are read for this).
   Symlinks in `app/` are ignored when choosing the AppImage to run.
 - **Output sanitizing**: everything the app prints passes through a filter
   that defangs ESC, C1 controls (in their UTF-8 form) and other control
@@ -208,7 +230,9 @@ them as hostile:
   no window left.
 - `--shell` starts a *separate* sandbox with the same folders and settings. It
   runs `bash --noprofile --norc`, because the dotfiles in `home/` are
-  app-controlled.
+  app-controlled. Its `PATH` has `home/.local/bin` (app-writable) last, so the
+  commands you type are the system's. The app's own `PATH` has it first, as
+  usual.
 
 ## 10. Accepted trade-offs and what is not protected
 
@@ -222,13 +246,16 @@ them as hostile:
 - The folder ownership check ignores ACLs and doesn't look at parent folders.
 - With ssh-agent forwarding, the app can add and remove agent keys.
 - `/usr` (including `/usr/local`) is fully visible. `/sys/class/net` shows the
-  host's network interface names. `/proc/keys` shows the names of keys in your
+  host's network interfaces: their names and hardware (MAC) addresses. `/proc/keys` shows the names of keys in your
   session and user keyrings (not their contents).
 - A focused app window can read the clipboard. On KWin before 6.8 the app can
   read and replace it at any time (section 5).
 - `--shell` output reaches your terminal unfiltered (it is a real pseudo-terminal
-  by design). Programs in `home/` that you run in such a shell are
-  app-controlled.
+  by design). Programs from `home/` that you run in such a shell (by path, or
+  because only `home/.local/bin` has them) are app-controlled.
+- Like any graphical program, the app can show windows that imitate other
+  programs, for example a fake password prompt. The script can't mark its
+  windows as coming from the sandbox.
 - Your own other processes (same user, outside the sandbox) can inspect and
   signal the sandbox's processes.
 - The app can rewrite its own AppImage in `app/` (self-update). Only ever start

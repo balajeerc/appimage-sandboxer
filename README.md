@@ -49,7 +49,8 @@ in brackets:
 1. **Name** shown in the app menu and in notifications.
 2. **ssh-agent**: forward your agent, so the app can log in to servers with
    the keys loaded in it (it can use them, not copy them).
-3. **Audio**: playback *and* microphone.
+3. **Audio**: playback *and* microphone (with PipeWire, the app can also see
+   camera and screen-sharing streams).
 4. **GPU acceleration**.
 5. **Extra arguments** passed to the app on every launch.
 6. **Network**: isolated (recommended) or shared (see below).
@@ -69,7 +70,9 @@ appimage-sandbox.sh --configure       answer the setup questions again
 appimage-sandbox.sh --shell [ARGS]    a bash shell in a separate sandbox with the same
                                       folders and settings (it can't see the app's
                                       processes or its localhost); ARGS go to bash,
-                                      e.g. --shell -c 'ls ~'
+                                      e.g. --shell -c 'ls ~'. Commands you type there
+                                      are the system's: the app's home/.local/bin
+                                      comes last in PATH
 appimage-sandbox.sh --stop            stop the running app, and anything it left running
                                       in its sandbox (--shell sessions are left open)
 appimage-sandbox.sh --install-desktop    add it to the app menu
@@ -123,7 +126,8 @@ through the script.
   XWayland's X11 socket. Choose this only for an app that really needs to talk to
   something running on your computer.
 
-Change it with `--configure`.
+Change it with `--configure`. A `NETWORK=` value in `sandbox.conf` other than
+`isolated` or `shared` (a typo) is reported and treated as isolated.
 
 ## Updates
 
@@ -151,6 +155,10 @@ CATEGORIES="Development;"  app menu categories
 - **Nothing happens when started from the menu**: look at `sandbox.log` in the
   app folder. Messages also appear as desktop notifications (if `notify-send`
   is installed).
+- **"left ... where it is: it didn't finish identifying itself"**: a dropped
+  AppImage is inspected in a throwaway sandbox before it is used, with a time
+  limit of 2 minutes. This one didn't finish in time, so it was left alone and
+  the installed version started. Download it again, or remove it.
 - **"... is already running"**: something the app started is probably still
   running in its sandbox, even if there is no window. Stop it with
   `appimage-sandbox.sh --dir <folder> --stop`.

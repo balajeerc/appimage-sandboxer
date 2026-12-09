@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make-standin.sh OUT [--name N] [--id ID] [--version V] [--icon] [--fail-extract] [--probe]
+# make-standin.sh OUT [--name N] [--id ID] [--version V] [--icon] [--fail-extract] [--hang-extract] [--probe]
 #
 # Builds a stand-in "AppImage": a shell stub with a tar payload after a
 # __PAYLOAD__ line. It behaves like the parts of an AppImage the script uses:
@@ -10,11 +10,12 @@
 #   AppRun --simulate-update   copies $HOME/next.AppImage over $APPIMAGE, starts
 #                              "$APPIMAGE" --relaunched (output in ~/relaunch.log), exits
 # --fail-extract: --appimage-extract prints an error and fails.
+# --hang-extract: --appimage-extract never returns (it runs "sleep 987").
 # --probe: at extract time the .desktop Name reports whether keyctl works and which
 #          file descriptors the extracting process has (identify/extractor sandboxes).
 set -euo pipefail
 out=$1; shift
-name=Standin id=Standin version=1.0 icon=0 fail=0 probe=0
+name=Standin id=Standin version=1.0 icon=0 fail=0 hang=0 probe=0
 while (( $# )); do
   case $1 in
     --name) name=$2; shift 2 ;;
@@ -22,6 +23,7 @@ while (( $# )); do
     --version) version=$2; shift 2 ;;
     --icon) icon=1; shift ;;
     --fail-extract) fail=1; shift ;;
+    --hang-extract) hang=1; shift ;;
     --probe) probe=1; shift ;;
     *) echo "make-standin.sh: unknown option $1" >&2; exit 2 ;;
   esac
@@ -60,6 +62,7 @@ line=\$(awk '/^__PAYLOAD__\$/ { print NR + 1; exit }' "\$self")
 unpack() { mkdir -p "\$1" && tail -n +"\$line" "\$self" | tar -xzf - -C "\$1"; }
 if [ "\${1:-}" = --appimage-extract ]; then
   if [ $fail = 1 ]; then echo "stand-in: cannot extract (simulated failure)" >&2; exit 1; fi
+  if [ $hang = 1 ]; then sleep 987; fi
   unpack squashfs-root || exit 1
   if [ $probe = 1 ]; then
     k=\$(/usr/bin/python3 -I -c 'import ctypes, os

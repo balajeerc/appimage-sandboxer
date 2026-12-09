@@ -97,6 +97,9 @@ KEYCTL_PROBE="/usr/bin/python3 -I -c 'import ctypes
 l = ctypes.CDLL(None, use_errno=True)
 r = l.syscall($KEYCTL_NR, 0, -3 & 0xffffffff, 0)
 print(\"keyctl\", \"EPERM\" if r == -1 and ctypes.get_errno() == 1 else \"OPEN\")'"
+# A sh snippet: prints "CAS n", the number of CA certificates Python's default
+# TLS setup loads (the system's trust store).
+CA_PROBE="/usr/bin/python3 -I -c 'import ssl; print(\"CAS\", ssl.create_default_context().cert_store_stats()[\"x509_ca\"])'"
 # Lists the fds of the shell running standin.cmd: "FD n target".
 # (An fd that is gone by the time it is looked at was the listing's own.)
 FD_PROBE='for f in /proc/$$/fd/*; do [ -e "$f" ] || continue; printf "FD %s " "${f##*/}"; readlink "$f"; done'
@@ -235,6 +238,13 @@ t_mistyped_option() {
   : >"$S/empty"
   run_tty "$S/out" "$S/empty" -- --dir "$d" -- --foo bar || fail "launch"
   assert_grep 'args=--foo bar' "$S/out"
+  # "x.AppImage" as the first argument: ignored (a common slip), but not after "--" (N7)
+  run_tty "$S/out" "$S/empty" -- --dir "$d" Foo.AppImage || fail "launch with a file name"
+  assert_grep "ignoring 'Foo.AppImage'" "$S/out"
+  assert_grep 'args=$' "$S/out"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" -- Foo.AppImage x || fail "launch with -- file name"
+  assert_no_grep "ignoring" "$S/out"
+  assert_grep 'args=Foo.AppImage x$' "$S/out"
 }
 
 t_app_view() {   # S1, S4 (fds 3-9, 12, 200), runtime dir 0700, Patch B /etc and /sys
@@ -247,7 +257,11 @@ echo \"ETC \$(ls /etc | tr '\n' ' ')\"
 echo \"SYS \$(ls /sys | tr '\n' ' ')\"
 touch /etc/x 2>/dev/null && echo ETC-WRITABLE; touch /sys/x 2>/dev/null && echo SYS-WRITABLE
 echo \"MID \$(cat /etc/machine-id 2>/dev/null)\"
-echo \"TMP \$TMPDIR\""
+echo \"TMP \$TMPDIR\"
+echo \"PATH \$PATH\"
+echo \"PKI \$(ls /etc/pki 2>/dev/null | tr '\n' ' ')\"
+echo \"VARRUN \$(readlink /var/run) \$(test -d /var/run/user/\$(id -u) && echo dir-ok)\"
+$CA_PROBE"
   : >"$S/empty"
   run_tty "$S/out" "$S/empty" -- --dir "$d" 3<"$SECRET" 4<"$SECRET" 5<"$SECRET" 6<"$SECRET" \
     7<"$SECRET" 8<"$SECRET" 9<"$SECRET" 12<"$SECRET" 200<"$SECRET" || { cat "$S/out"; fail "launch"; }
@@ -260,6 +274,21 @@ echo \"TMP \$TMPDIR\""
   assert_grep '^SYS block bus class dev devices *$' "$S/out"
   assert_no_grep 'ETC-WRITABLE|SYS-WRITABLE' "$S/out"
   assert_grep "^TMP $HOME/.cache/tmp\$" "$S/out"
+  # the app's PATH still starts with home/.local/bin (only --shell puts it last)
+  assert_grep "^PATH $HOME/.local/bin:/usr/local/sbin:" "$S/out"
+  # /var/run -> ../run, as on the host (N7)
+  assert_grep '^VARRUN \.\./run dir-ok$' "$S/out"
+  # /etc/pki: only the certificate parts that exist on the host (N6)
+  local x want_pki="" host_cas
+  for x in ca-trust java tls; do [[ ! -e /etc/pki/$x ]] || want_pki+="$x "; done
+  assert_grep "^PKI $want_pki\$" "$S/out" "/etc/pki is not narrowed to tls, ca-trust, java"
+  # and the trust store is complete: the same CA certificates as on the host
+  host_cas=$(sh -c "$CA_PROBE")
+  if [[ $host_cas == "CAS 0" ]]; then
+    note "the host's Python loads no CA certificates up front: trust store check not run"
+  else
+    assert_grep "^$host_cas\$" "$S/out" "CA certificates differ from the host's ($host_cas)"
+  fi
   if [[ -s /etc/machine-id ]]; then
     mid1=$(sed -n 's/^MID //p' "$S/out")
     [[ -n $mid1 && $mid1 != "$(cat /etc/machine-id)" ]] || fail "machine-id is the host's"
@@ -278,6 +307,17 @@ t_shell() {   # --shell -c and interactive; fds; keyctl; its own TMPDIR
   assert_grep '^hi-from-shell' "$S/out"
   assert_grep "^TMP $HOME/.cache/tmp-other\$" "$S/out"
   assert_grep '^keyctl EPERM' "$S/out"
+  # commands typed in --shell are the system's: a planted home/.local/bin/ls is
+  # not run for "ls", home/.local/bin comes last (N4)
+  mkdir -p "$d/home/.local/bin"
+  printf '#!/bin/sh\necho PLANTED-LS\n' >"$d/home/.local/bin/ls"
+  printf '#!/bin/sh\necho ONLY-IN-HOME\n' >"$d/home/.local/bin/only-in-home"
+  chmod 755 "$d/home/.local/bin/ls" "$d/home/.local/bin/only-in-home"
+  "$SCRIPT" --dir "$d" --shell -c 'ls -d /; only-in-home; echo "PATH=$PATH"' </dev/null >"$S/out2" 2>&1 ||
+    { cat "$S/out2"; fail "--shell -c with planted programs"; }
+  assert_no_grep PLANTED-LS "$S/out2" "the app's ls ran for 'ls' in --shell"
+  assert_grep '^ONLY-IN-HOME$' "$S/out2"
+  assert_grep "^PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin\$" "$S/out2"
   local n t
   while read -r _ n t; do
     [[ $t != "$SECRET" ]] || fail "secret fd $n in --shell"
@@ -671,9 +711,12 @@ t_crypto_policies() {   # RHEL: ssh inside works with the crypto-policies includ
   assert_grep RUN-SSH-G-OK "$S/out"
 }
 
-t_wayland_context() {   # Patch A
-  local d n0 n1 pid
-  d=$(new_folder wl); make_sandbox "$d"
+t_wayland_context() {   # Patch A; N1: the app id is the script's own
+  local d n0 n1 pid want i
+  # an AppImage that names itself after a privileged desktop entry (N1)
+  d=$(new_folder wl); mkdir -p "$d/app"
+  standin "$d/app/Spectacle-1.0.AppImage" --id org.kde.spectacle --name Spectacle
+  make_sandbox "$d" APP_ID=org.kde.spectacle
   cmd_file "$d" 'echo "GLOBALS $(/usr/bin/python3 "$APPDIR/wl-globals.py" | tr "\n" " ")"; : >"$HOME/started"; [ -e "$HOME/hold" ] && sleep 30; true'
   : >"$S/empty"
   n0=$(grep -c context-closed "$S/comp.log")
@@ -682,7 +725,14 @@ t_wayland_context() {   # Patch A
   assert_no_grep '^GLOBALS .*(ext_data_control|wp_security_context)' "$S/out" "privileged globals visible"
   /usr/bin/python3 "$HERE/wl-globals.py" >"$S/direct"
   assert_grep ext_data_control_manager_v1 "$S/direct"
-  assert_grep 'context-created engine=appimage-sandbox app_id=Standin' "$S/comp.log"
+  # the app id is "appimage-sandbox." + a hash of the folder path, never the
+  # id the AppImage chose (KWin before 6.8 grants privileges by that name)
+  want="appimage-sandbox.$(printf '%s' "$(cd "$d" && pwd -P)" | sha256sum | cut -c1-16)"
+  assert_grep "context-created engine=appimage-sandbox app_id=${want//./\\.} instance=" "$S/comp.log"
+  assert_no_grep 'app_id=org\.kde\.spectacle' "$S/comp.log" "the AppImage's own id reached the compositor"
+  if grep 'context-created' "$S/comp.log" | grep -vE ' app_id=appimage-sandbox\.[0-9a-f]{16} instance='; then
+    fail "a security context with an app id the script didn't make"
+  fi
   # the compositor sees the hangup asynchronously
   wait_for 10 test "$(grep -c context-closed "$S/comp.log")" -gt "$n0" || fail "context not closed after exit"
   # SIGKILL of the script: the compositor still gets its hangup
@@ -701,7 +751,23 @@ t_wayland_context() {   # Patch A
   kill "$COMP_PID"
   start_compositor wayland-refuse "$S/comp-refuse.log" --refuse; BG+=("$COMP_PID")
   WAYLAND_DISPLAY=wayland-refuse run_tty "$S/out" "$S/empty" -- --dir "$d" && fail "started after a refusal"
-  assert_grep 'refused' "$S/out"; [[ ! -e $d/home/started ]] || fail "app started"
+  assert_grep 'the compositor refused: refused by test compositor' "$S/out"; [[ ! -e $d/home/started ]] || fail "app started"
+  # The compositor hangs up right after refusing, sometimes while the helper is
+  # still sending ("Broken pipe"). The refusal must be reported every time:
+  # the script's Wayland helper, 40 times against the refusing compositor.
+  local r; r=$(mktemp -d "$S/wl-race.XXXXXX")
+  awk "/^WL_CONTEXT='\$/ {f = 1; next} f && /^'\$/ {exit} f" "$SCRIPT" >"$r/wl-context.py"
+  [[ -s $r/wl-context.py ]] || fail "WL_CONTEXT not found in the script"
+  : >"$r/results"
+  for i in $(seq 40); do
+    mkfifo "$r/close$i"
+    /usr/bin/python3 -I "$r/wl-context.py" "$XDG_RUNTIME_DIR/wayland-refuse" "$r/sock$i" "$r/close$i" \
+      appimage-sandbox test "$i" 2>&1 6<>"$r/close$i" | tail -n 1 >>"$r/results"
+  done
+  [[ $(grep -c . "$r/results") == 40 ]] || { cat "$r/results"; fail "not 40 results from the Wayland helper"; }
+  if grep -v '^the compositor refused: refused by test compositor$' "$r/results"; then
+    fail "the refusal was not reported (see above)"
+  fi
   kill "$COMP_PID"
   # opt-out
   echo 'WAYLAND_UNRESTRICTED=1' >>"$d/sandbox.conf"
@@ -813,12 +879,86 @@ exec /usr/bin/cp "$@"
   assert_grep 'test-key' "$S/out"
 }
 
+t_helper_time_limit() {   # N2: a hanging AppImage can't hang launches (3 s limit for the test)
+  local d t0
+  # test-only: the script accepts a SHORTER limit from here (never a longer one)
+  export APPIMAGE_SANDBOX_TEST_HELPER_LIMIT=3
+  # a dropped update that hangs while being identified: left alone, the
+  # installed version starts (menu-style launch: notification, sandbox.log)
+  d=$(new_folder hang); make_sandbox "$d"
+  standin "$d/Standin-2.0.AppImage" --version 2.0 --hang-extract
+  : >"$TEST_NOTIFY_LOG"
+  t0=$SECONDS
+  run_bg_plain "$S/out" --dir "$d" || { cat "$S/out"; fail "launch with a hanging dropped file"; }
+  (( SECONDS - t0 < 20 )) || fail "launch took $((SECONDS - t0))s"
+  assert_grep "left Standin-2.0.AppImage where it is: it didn't finish identifying itself within 3 seconds" "$TEST_NOTIFY_LOG"
+  assert_grep 'standin Standin version 1.0 ' "$d/sandbox.log"
+  [[ -f $d/Standin-2.0.AppImage && ! -e $d/app/Standin-2.0.AppImage ]] || fail "the hanging file was moved"
+  wait_for 5 sh -c '! pgrep -f "(^|/)sleep 987\$" >/dev/null' || fail "the timed-out helper sandbox is still running"
+  # a new folder with only a hanging AppImage: nothing is set up
+  d=$(new_folder hang-new); standin "$d/Hang-1.0.AppImage" --hang-extract
+  answers "$S/ans" y y
+  run_tty "$S/out" "$S/ans" -- --dir "$d" && fail "set up from a hanging AppImage"
+  assert_grep "couldn't identify the AppImage here" "$S/out"
+  [[ ! -e $d/sandbox.conf ]] || fail "sandbox.conf created"
+  # an installed AppImage that hangs: identifying it and reading its menu data
+  # give up, --install-desktop finishes with defaults
+  d=$(new_folder hang-installed); mkdir -p "$d/app"
+  standin "$d/app/Standin-1.0.AppImage" --hang-extract
+  make_sandbox "$d" 'APP_ID='
+  t0=$SECONDS
+  run_bg_plain "$S/out" --dir "$d" --install-desktop || { cat "$S/out"; fail "--install-desktop with a hanging AppImage"; }
+  (( SECONDS - t0 < 25 )) || fail "--install-desktop took $((SECONDS - t0))s"
+  assert_grep "couldn't read metadata" "$S/out"
+  assert_grep '^APP_ID=file:standin$' "$d/sandbox.conf"    # identify_installed gave up: file name
+  ls "$XDG_DATA_HOME"/applications/sandboxed-hang-installed-*.desktop >/dev/null || fail "no menu entry"
+  # the ssh writer: a planted mkdir (home/.local/bin is first in its PATH) hangs it
+  printf 'Host hanghost\n  HostName 192.0.2.20\nUserKnownHostsFile %s/known_hosts\nGlobalKnownHostsFile /dev/null\n' "$S" >"$S/ssh_config-hang"
+  mkdir -p "$d/home/.local/bin"
+  printf '#!/bin/sh\nexec sleep 987\n' >"$d/home/.local/bin/mkdir"; chmod 755 "$d/home/.local/bin/mkdir"
+  t0=$SECONDS
+  TEST_SSH_CONFIG=$S/ssh_config-hang run_bg_plain "$S/out" --dir "$d" --add-ssh-host hanghost && fail "--add-ssh-host succeeded"
+  (( SECONDS - t0 < 20 )) || fail "--add-ssh-host took $((SECONDS - t0))s"
+  assert_grep "couldn't write the ssh files" "$S/out"
+  wait_for 5 sh -c '! pgrep -f "(^|/)sleep 987\$" >/dev/null' || fail "a timed-out helper sandbox is still running"
+}
+
+t_update_future_dated() {   # N3: a dropped update beats a file in app/ dated in the future
+  local d; d=$(new_folder future); make_sandbox "$d"
+  standin "$d/app/zz-old.AppImage" --version 1.5; touch -d '2031-01-01 00:00:00' "$d/app/zz-old.AppImage"
+  # a symlink in app/ is never the one that runs, so its date doesn't count
+  : >"$S/far-future"; touch -d '2040-01-01 00:00:00' "$S/far-future"; ln -s "$S/far-future" "$d/app/zzz.AppImage"
+  : >"$S/empty"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 1"
+  assert_grep 'standin Standin version 1.5 ' "$S/out"
+  standin "$d/Standin-3.0.AppImage" --version 3.0
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch 2"; }
+  assert_grep 'added Standin-3.0.AppImage' "$S/out"
+  assert_grep 'standin Standin version 3.0 ' "$S/out"
+  [[ $(stat -c %Y "$d/app/Standin-3.0.AppImage") == $(( $(stat -c %Y "$d/app/zz-old.AppImage") + 1 )) ]] ||
+    fail "the update isn't dated one second after the future-dated file"
+}
+
+t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as isolated
+  local d; d=$(new_folder nettypo); make_sandbox "$d" NETWORK=Shared
+  cmd_file "$d" 'echo "IFACES $(grep -v "^ *lo:" /proc/net/dev | grep -c ":")"'
+  fake_pasta "$S/pasta-typo" ': >"$TEST_PASTA_MARK"; exit 0'
+  rm -f "$S/pasta-typo-called"
+  : >"$S/empty"
+  TEST_PASTA_MARK=$S/pasta-typo-called PATH="$S/pasta-typo:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" ||
+    { cat "$S/out"; fail "launch"; }
+  assert_grep "NETWORK='Shared' in sandbox.conf is neither isolated nor shared; using isolated" "$S/out"
+  [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started: the network isn't isolated"
+  assert_grep '^IFACES 0$' "$S/out"
+}
+
 # =============================== runner ===============================================
 ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two_apps_new_folder
      refusals mistyped_option app_view shell identify_and_extractor install_desktop_exec self_update
      uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
-     crypto_policies wayland_context clipboard_warning add_ssh_host)
+     crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
+     network_typo)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()
