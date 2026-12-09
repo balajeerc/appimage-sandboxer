@@ -197,10 +197,14 @@ them as hostile:
 - Accepted AppImages are moved with an explicit destination name: a name the
   app planted in `app/` (even a symlink) is replaced, never followed. The newest
   of the dropped files (by date; same date: by version-aware name order) is
-  timestamped first, while still in the top folder, so it is the one that runs:
-  with the current time, or one second after the newest file in `app/` if that
-  is dated in the future (only the dates of files in `app/` are read for this).
-  Symlinks in `app/` are ignored when choosing the AppImage to run.
+  dated first, while still in the top folder, so it is the one that runs: later
+  than the other dropped files and than every file in `app/`, even one dated in
+  the future, and never earlier than now or its own date. Only the dates of the
+  files in `app/` are read for this. A file in `app/` dated at the latest date
+  the filesystem can store can't be beaten that way: then the script checks
+  which file will run and says so, naming the file that blocks the update,
+  instead of reporting the update as added. Symlinks in `app/` are ignored when
+  choosing the AppImage to run.
 - **Output sanitizing**: everything the app prints passes through a filter
   that defangs ESC, C1 controls (in their UTF-8 form) and other control
   characters, before it reaches your terminal or `sandbox.log`. App-chosen file

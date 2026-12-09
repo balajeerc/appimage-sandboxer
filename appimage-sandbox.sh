@@ -328,8 +328,8 @@ if [[ -f $CONF ]]; then
   source "$CONF"
 fi
 LABEL="${NAME:-$FOLDER_NAME}"
-if [[ $NETWORK != isolated && $NETWORK != shared ]]; then
-  notify "NETWORK='$(printable "$NETWORK")' in sandbox.conf is neither isolated nor shared; using isolated"
+if [[ ${NETWORK:-} != isolated && ${NETWORK:-} != shared ]]; then
+  notify "NETWORK='$(printable "${NETWORK:-}")' in sandbox.conf is neither isolated nor shared; using isolated"
   NETWORK=isolated
 fi
 if [[ ! $STOP_GRACE =~ ^[0-9]{1,3}$ ]]; then
@@ -1656,35 +1656,50 @@ for r in "${hung[@]}"; do
 done
 # Accept = move into app/. The newest file in app/ is the one that runs, so the
 # newest of the dropped ones (by date; same date: by version-aware name order) is
-# touched first, while still in this folder (which the app can't write). The
-# move names its destination explicitly (-T): a name the app planted in app/ is
-# replaced, never followed.
+# dated first, while still in this folder (which the app can't write): later than
+# the other dropped files and than everything already in app/, even a file dated
+# in the future (app/ is app-writable; only dates are read there), and never
+# earlier than now or its own date. The move names its destination explicitly
+# (-T): a name the app planted in app/ is replaced, never followed. Afterwards,
+# the file that will run is checked: a filesystem can't store every date, so a
+# file in app/ dated at its limit can't be beaten, and then that is what you're told.
 accept_dropped() {
-  local f m newest="" best=-1 ties=()
+  local f m newest="" dmax="" ties=() amax="" target run when moved=()
+  local lim=$(( 1 << 62 ))                   # dates beyond this get no "+ 1" (no overflow)
   (( ${#accepted[@]} > 0 )) || return 0
   for f in "${accepted[@]}"; do              # file names may contain anything, even newlines
     m=$(stat -c %Y -- "$f")
-    if (( m > best )); then best=$m; ties=("$f")
-    elif (( m == best )); then ties+=("$f"); fi
+    if [[ -z $dmax ]] || (( m > dmax )); then dmax=$m; ties=("$f")
+    elif (( m == dmax )); then ties+=("$f"); fi
   done
   newest=$(printf '%s\0' "${ties[@]}" | sort -zV | tail -z -n 1 | tr -d '\0')
-  # It must also be newer than everything already in app/, even a file dated in
-  # the future (app/ is app-writable; only the dates are read there).
-  best=0
   shopt -s nullglob nocaseglob
   for f in "$APP_DIR"/*.appimage; do
     [[ -f $f && ! -L $f ]] || continue
     m=$(stat -c %Y -- "$f" 2>/dev/null) || continue
-    if (( m > best )); then best=$m; fi
+    if [[ -z $amax ]] || (( m > amax )); then amax=$m; fi
   done
   shopt -u nullglob nocaseglob
-  if (( best < $(date +%s) )) || ! touch -c -d "@$((best + 1))" -- "$newest" 2>/dev/null; then
-    touch -c -- "$newest"
-  fi
+  target=$(date +%s)
+  if (( dmax > target )); then target=$dmax; fi
+  if (( ${#ties[@]} > 1 && dmax < lim && dmax + 1 > target )); then target=$((dmax + 1)); fi
+  if [[ -n $amax ]] && (( amax < lim && amax + 1 > target )); then target=$((amax + 1)); fi
+  touch -c -d "@$target" -- "$newest" 2>/dev/null || touch -c -- "$newest"
   for f in "${accepted[@]}"; do
     if ! mv -fT -- "$f" "$APP_DIR/${f##*/}" 2>/dev/null; then
       notify "couldn't move $(printable "${f##*/}") into app/: something with that name is in the way there (app/$(printable "${f##*/}")). Remove it, then start again; starting the version already installed."
       continue
+    fi
+    moved+=("$f")
+  done
+  for f in "${moved[@]}"; do
+    if [[ $f == "$newest" ]]; then
+      run=$(newest_installed)
+      if [[ -n $run && $run != "$APP_DIR/${f##*/}" ]]; then
+        when=$(date -d "@$(stat -c %Y -- "$run" 2>/dev/null)" +%F 2>/dev/null) || when="far in the future"
+        notify "moved $(printable "${f##*/}") into app/, but it won't run: app/$(printable "${run##*/}") is dated $when, and $(printable "${f##*/}") can't be dated later than that on this filesystem. The app may have put that file there. Until you remove app/$(printable "${run##*/}") (then start again), that one is what runs."
+        continue
+      fi
     fi
     echo "sandbox: added $(printable "$(basename "$f")") to app/ (same app: $APP_ID)" >&2
   done

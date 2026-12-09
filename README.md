@@ -159,6 +159,10 @@ CATEGORIES="Development;"  app menu categories
   AppImage is inspected in a throwaway sandbox before it is used, with a time
   limit of 2 minutes. This one didn't finish in time, so it was left alone and
   the installed version started. Download it again, or remove it.
+- **"moved ... into app/, but it won't run: app/X is dated ..."**: a file in
+  `app/` is dated so far in the future that the new version can't be dated
+  later, and the newest file is the one that runs. Remove `app/X`, then start
+  again.
 - **"... is already running"**: something the app started is probably still
   running in its sandbox, even if there is no window. Stop it with
   `appimage-sandbox.sh --dir <folder> --stop`.

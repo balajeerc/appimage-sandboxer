@@ -937,6 +937,40 @@ t_update_future_dated() {   # N3: a dropped update beats a file in app/ dated in
   assert_grep 'standin Standin version 3.0 ' "$S/out"
   [[ $(stat -c %Y "$d/app/Standin-3.0.AppImage") == $(( $(stat -c %Y "$d/app/zz-old.AppImage") + 1 )) ]] ||
     fail "the update isn't dated one second after the future-dated file"
+  # MR-F-001: a file in app/ dated at the latest date there is (2**63-1 seconds;
+  # filesystems clamp it to their maximum). Either the update runs, or it isn't
+  # reported as added and the message names the file that blocks it.
+  standin "$d/app/0-evil.AppImage" --version 1.6
+  /usr/bin/python3 -c 'import os, sys; os.utime(sys.argv[1], (0, 2**63 - 1))' "$d/app/0-evil.AppImage" ||
+    fail "couldn't date the file"
+  standin "$d/Standin-4.0.AppImage" --version 4.0
+  : >"$TEST_NOTIFY_LOG"
+  run_bg_plain "$S/out" --dir "$d" || { cat "$S/out"; fail "launch 3"; }
+  if grep -q 'standin Standin version 4.0 ' "$d/sandbox.log"; then
+    assert_no_grep "won't run" "$TEST_NOTIFY_LOG"
+    note "this filesystem stores a later date: the update ran"
+  else
+    assert_grep "moved Standin-4.0.AppImage into app/, but it won't run: app/0-evil.AppImage is dated " "$TEST_NOTIFY_LOG"
+    assert_no_grep 'added Standin-4.0' "$S/out"
+    assert_grep 'standin Standin version 1.6 ' "$d/sandbox.log"
+    # once that file is gone, the update runs
+    rm -f "$d/app/0-evil.AppImage"
+    run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 4"
+    assert_grep 'standin Standin version 4.0 ' "$S/out"
+  fi
+  # MR-F-002: several dropped files dated in the future: the newest keeps its
+  # date (never moved back to "now"), and a same-date tie is broken for good
+  d=$(new_folder future2); make_sandbox "$d"
+  standin "$d/Standin-3.0.AppImage" --version 3.0; touch -d '2030-01-01 00:00:00' "$d/Standin-3.0.AppImage"
+  standin "$d/Standin-2.0.AppImage" --version 2.0; touch -d '2029-01-01 00:00:00' "$d/Standin-2.0.AppImage"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 5"
+  assert_grep 'standin Standin version 3.0 ' "$S/out"
+  [[ $(stat -c %Y "$d/app/Standin-3.0.AppImage") == $(date -d '2030-01-01 00:00:00' +%s) ]] ||
+    fail "the newest dropped file's own date was changed"
+  standin "$d/Standin-4.5.AppImage" --version 4.5; touch -d '2031-06-01 00:00:00' "$d/Standin-4.5.AppImage"
+  standin "$d/Standin-5.0.AppImage" --version 5.0; touch -d '2031-06-01 00:00:00' "$d/Standin-5.0.AppImage"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 6"
+  assert_grep 'standin Standin version 5.0 ' "$S/out"
 }
 
 t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as isolated
@@ -950,6 +984,12 @@ t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as i
   assert_grep "NETWORK='Shared' in sandbox.conf is neither isolated nor shared; using isolated" "$S/out"
   [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started: the network isn't isolated"
   assert_grep '^IFACES 0$' "$S/out"
+  # "unset NETWORK" in sandbox.conf: the same message, not a bash error (MR-F-003)
+  echo 'unset NETWORK' >>"$d/sandbox.conf"; rm -f "$S/pasta-typo-called"
+  TEST_PASTA_MARK=$S/pasta-typo-called PATH="$S/pasta-typo:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" ||
+    { cat "$S/out"; fail "launch with NETWORK unset"; }
+  assert_grep "NETWORK='' in sandbox.conf is neither isolated nor shared; using isolated" "$S/out"
+  [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started (NETWORK unset)"
 }
 
 # =============================== runner ===============================================
