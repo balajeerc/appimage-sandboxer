@@ -53,7 +53,7 @@
 # "sandboxed" (wp_security_context_v1, the mechanism Flatpak uses), not the
 # desktop's own socket. Copy and paste work the normal way (while its window
 # has focus); clipboard-manager style access at any time is the desktop's to
-# refuse. If the desktop can't provide such a socket the script refuses to
+# refuse (KWin does from 6.8; setup tells you if your desktop doesn't). If the desktop can't provide such a socket the script refuses to
 # run, unless you put WAYLAND_UNRESTRICTED=1 in sandbox.conf.
 # Network: "isolated" (default) = its own network with full internet access,
 # but services on this computer's localhost (127.0.0.1) are out of reach;
@@ -529,6 +529,31 @@ EOF
   LABEL="$NAME"
   echo
   echo "Saved $CONF"
+  warn_old_kwin_clipboard
+}
+
+# Setup-time check (first run and --configure only, never at launch): KWin before
+# 6.8 still offers the clipboard-manager protocol (data control) to sandboxed
+# clients, so the restricted Wayland socket doesn't keep the app from reading
+# the clipboard at any time there. Only in a KDE session, and only from the
+# version kwin_wayland (on your PATH, outside the app folder) reports; says
+# nothing if that can't be found or read.
+warn_old_kwin_clipboard() {
+  local kwin ver
+  [[ $WAYLAND_UNRESTRICTED != 1 && :${XDG_CURRENT_DESKTOP:-}: == *:[Kk][Dd][Ee]:* ]] || return 0
+  kwin=$(command -v kwin_wayland) || return 0
+  [[ $kwin == /* && $kwin != "$DIR"/* ]] || return 0
+  ver=$("$kwin" --version </dev/null 2>/dev/null 6>&- 8>&- 9>&- | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1) || true
+  [[ -n $ver ]] || return 0
+  [[ $(printf '%s\n' 6.8.0 "$ver" | sort -V | head -n1) != 6.8.0 ]] || return 0
+  cat <<EOF
+
+Note about the clipboard: this desktop runs KWin $ver. Before 6.8, KWin gives
+sandboxed apps the clipboard-manager protocol (data control) too, so this app
+can read and replace your clipboard at any time, even when none of its windows
+has focus. KWin 6.8 and newer don't offer it to sandboxed apps. There is nothing
+to configure here: it goes away when your desktop is updated.
+EOF
 }
 
 offer_menu_entry() {

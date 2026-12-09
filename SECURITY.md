@@ -97,13 +97,25 @@ Nothing else of your home folder or file system is visible.
   windows' keystrokes).
 - The app doesn't get the desktop's own Wayland socket. The script asks the
   compositor for a separate socket through `wp_security_context_v1` (the
-  mechanism Flatpak uses). The compositor treats clients on it as sandboxed. KWin
-  then hides privileged protocols such as `ext_data_control_manager_v1` (read
-  and replace the clipboard at any time), window management, fake input and
-  screencasting. That socket goes away when the script exits.
+  mechanism Flatpak uses). The compositor treats clients on it as sandboxed and
+  decides which privileged protocols to hide from them; that depends on the
+  compositor and its version. That socket goes away when the script exits.
+- **The clipboard depends on the KWin version.** KWin 6.8 and newer hide the
+  clipboard-manager protocol (`ext_data_control_manager_v1`: read and replace
+  the clipboard at any time, without focus) from sandboxed clients. KWin before
+  6.8 still offers it through the restricted socket, so there the app *can* read
+  and replace the clipboard at any time. On those versions the restricted socket
+  still hides the security-context manager itself, so the app can't make
+  sockets of its own. Which other privileged protocols (window management, fake
+  input, screencasting ...) are hidden also depends on the version. To see what
+  the app is offered: `appimage-sandbox.sh --shell -c wayland-info` (if
+  `wayland-info` is installed). In a KDE session, first-run setup and
+  `--configure` read the version from `kwin_wayland --version` and warn if it is
+  older than 6.8. Nothing is checked or changed at launch.
 - If the compositor can't provide such a socket, the app does not start.
   `WAYLAND_UNRESTRICTED=1` in `sandbox.conf` gives it the desktop's own socket
-  instead; it can then use those privileged protocols.
+  instead; it can then use every privileged protocol, including the clipboard
+  manager, on any KWin version.
 - Accepted: like any Wayland client, the app can read the clipboard while one of
   its windows has keyboard focus, without you pressing paste.
 
@@ -209,7 +221,8 @@ them as hostile:
 - `/usr` (including `/usr/local`) is fully visible. `/sys/class/net` shows the
   host's network interface names. `/proc/keys` shows the names of keys in your
   session and user keyrings (not their contents).
-- A focused app window can read the clipboard.
+- A focused app window can read the clipboard. On KWin before 6.8 the app can
+  read and replace it at any time (section 5).
 - `--shell` output reaches your terminal unfiltered (it is a real pseudo-terminal
   by design). Programs in `home/` that you run in such a shell are
   app-controlled.

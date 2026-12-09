@@ -54,8 +54,10 @@ in brackets:
 5. **Extra arguments** passed to the app on every launch.
 6. **Network**: isolated (recommended) or shared (see below).
 
-The answers go into `sandbox.conf` in the folder. The script then offers to add
-the app to your app menu, and starts it.
+The answers go into `sandbox.conf` in the folder. In a KDE session, the script
+also tells you if your KWin is older than 6.8: those versions let sandboxed apps
+read and replace the clipboard at any time (see Security below). It then offers
+to add the app to your app menu, and starts it.
 
 ## Everyday use
 
@@ -172,7 +174,12 @@ names stay visible in `/proc/keys`, their contents don't), a restricted Wayland 
 and (by default) no access to your computer's localhost. The script never runs
 the app's files on your computer. It also knows what it doesn't protect against
 (for example kernel bugs, or the app reading the clipboard while its window has
-focus). [SECURITY.md](SECURITY.md) explains every choice and the accepted
+focus).
+
+The restricted Wayland socket keeps the app from reading the clipboard at any
+time only if the desktop hides the clipboard-manager protocol from sandboxed
+apps: KWin 6.8 and newer do, older KWin doesn't. Setup and `--configure` warn
+about older KWin versions. [SECURITY.md](SECURITY.md) explains every choice and the accepted
 trade-offs.
 
 ## Tests

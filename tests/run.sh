@@ -61,7 +61,7 @@ export HOME=$S/home XDG_RUNTIME_DIR=$S/run XDG_DATA_HOME=$S/home/.local/share \
        XDG_CACHE_HOME=$S/home/.cache XDG_CONFIG_HOME=$S/home/.config \
        WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland LANG=C.UTF-8 \
        TEST_SSH_LOG=$S/ssh.log TEST_SSH_CONFIG=$S/ssh_config TEST_NOTIFY_LOG=$S/notify.log
-unset SSH_AUTH_SOCK SSH_AGENT_PID DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
+unset SSH_AUTH_SOCK SSH_AGENT_PID DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP
 # Fakes: pasta must exist but must not run in shared mode; notify-send records;
 # ssh never reads your real ~/.ssh (OpenSSH ignores $HOME, so -F is forced).
 fake_pasta "$S/bin" 'echo "test: unexpected pasta call" >&2; exit 99'
@@ -713,6 +713,44 @@ t_wayland_context() {   # Patch A
   [[ $(grep -c client-connected "$S/comp.log") == "$n1" ]] || fail "--install-desktop connected to the display"
 }
 
+t_clipboard_warning() {   # setup-time KWin version check (data control before KWin 6.8)
+  local d a=() v
+  mkdir -p "$S/kwin-old" "$S/kwin-new" "$S/kwin-bad"
+  printf '#!/bin/sh\necho "kwin 6.4.5"\n' >"$S/kwin-old/kwin_wayland"
+  printf '#!/bin/sh\necho "kwin 6.8.0"\n' >"$S/kwin-new/kwin_wayland"
+  printf '#!/bin/sh\necho "kwin: unknown"; exit 1\n' >"$S/kwin-bad/kwin_wayland"
+  chmod 755 "$S"/kwin-*/kwin_wayland
+  # first run, KDE session with KWin 6.4: warned
+  d=$(new_folder clip-first); standin "$d/Standin-1.0.AppImage"
+  [[ $BACKPORT == 1 ]] && a+=(y)
+  a+=("" "" n n n "" n n)
+  answers "$S/ans" "${a[@]}"
+  XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" ||
+    { cat "$S/out"; fail "first run"; }
+  assert_grep 'Note about the clipboard: this desktop runs KWin 6.4.5' "$S/out" "no warning at first-run setup"
+  # --configure: warned
+  answers "$S/ans" "" "" "" "" "" "" n
+  XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure"
+  assert_grep 'Note about the clipboard' "$S/out" "no warning at --configure"
+  # a normal launch: no version check, no warning
+  : >"$S/empty"
+  printf '#!/bin/sh\n: >"%s/kwin-ran"; echo "kwin 6.4.5"\n' "$S" >"$S/kwin-old/kwin_wayland"
+  XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch"
+  assert_grep 'standin Standin version' "$S/out"
+  assert_no_grep 'clipboard' "$S/out" "warning at launch"
+  [[ ! -e $S/kwin-ran ]] || fail "kwin_wayland was run at launch"
+  # no warning: KWin 6.8, unreadable version, no kwin_wayland, not a KDE session
+  for v in kwin-new kwin-bad; do
+    XDG_CURRENT_DESKTOP=KDE PATH="$S/$v:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure ($v)"
+    assert_no_grep 'Note about the clipboard' "$S/out" "warning with $v"
+  done
+  XDG_CURRENT_DESKTOP=KDE PATH=$(filtered_path nokwin kwin_wayland) run_tty "$S/out" "$S/ans" -- --dir "$d" --configure ||
+    fail "--configure (no kwin_wayland)"
+  assert_no_grep 'Note about the clipboard' "$S/out" "warning without kwin_wayland"
+  XDG_CURRENT_DESKTOP=GNOME PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure (GNOME)"
+  assert_no_grep 'Note about the clipboard' "$S/out" "warning outside KDE"
+}
+
 t_add_ssh_host() {   # with a scratch ssh config, key, known_hosts and agent only
   local d k agent_pid; d=$(new_folder sshhost); make_sandbox "$d" SSH_AGENT=1
   mkdir -p "$S/keys"; k=$S/keys/id_test
@@ -761,7 +799,7 @@ ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two
      refusals mistyped_option app_view shell identify_and_extractor install_desktop_exec self_update
      uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
-     crypto_policies wayland_context add_ssh_host)
+     crypto_policies wayland_context clipboard_warning add_ssh_host)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()
