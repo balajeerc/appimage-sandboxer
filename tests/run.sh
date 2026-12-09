@@ -734,14 +734,14 @@ t_wayland_context() {   # Patch A; N1: the app id is the script's own
     fail "a security context with an app id the script didn't make"
   fi
   # the compositor sees the hangup asynchronously
-  wait_for 10 test "$(grep -c context-closed "$S/comp.log")" -gt "$n0" || fail "context not closed after exit"
+  wait_for 10 more_lines_than context-closed "$S/comp.log" "$n0" || fail "context not closed after exit"
   # SIGKILL of the script: the compositor still gets its hangup
   n0=$(grep -c context-closed "$S/comp.log")
   : >"$d/home/hold"; rm -f "$d/home/started"
   "$SCRIPT" --dir "$d" </dev/null >/dev/null 2>&1 & pid=$!; BG+=("$pid")
   wait_for 20 test -e "$d/home/started" || fail "app didn't start"
   kill -KILL "$pid"; wait "$pid" 2>/dev/null
-  wait_for 10 test "$(grep -c context-closed "$S/comp.log")" -gt "$n0" || fail "no hangup after SIGKILL"
+  wait_for 10 more_lines_than context-closed "$S/comp.log" "$n0" || fail "no hangup after SIGKILL"
   rm -f "$d/home/hold"
   # no protocol: refuse; refusal by the compositor: refuse
   start_compositor wayland-nosc2 "$S/comp-nosc2.log" --no-security-context; BG+=("$COMP_PID")

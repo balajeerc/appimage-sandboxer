@@ -78,6 +78,11 @@ wait_for() {   # wait_for SECONDS COMMAND...: poll until COMMAND succeeds
   while (( n-- > 0 )); do "$@" && return 0; sleep 0.1; done
   return 1
 }
+# For wait_for: counts afresh on every poll. (wait_for 10 test "$(grep -c ...)" ...
+# would count only once, before the first poll.)
+more_lines_than() {   # more_lines_than PATTERN FILE N: more than N lines of FILE match?
+  (( $(grep -c -- "$1" "$2") > $3 ))
+}
 
 start_compositor() {   # start_compositor NAME LOG [options] -> sets COMP_PID
   rm -f -- "$XDG_RUNTIME_DIR/$1"
