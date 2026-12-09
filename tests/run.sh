@@ -190,15 +190,18 @@ t_refusals() {   # $HOME, nested, world-writable, X11, no Wayland, no pasta, no 
     : >"$S/empty"
     run_tty "$out" "$S/empty" -- --dir "$n" || { cat "$out"; fail "group-writable (own private group) refused"; }
   fi
-  local g
+  local g shared=""
   for g in $(id -G); do
-    if [[ -n $(getent group "$g" | cut -d: -f4) ]]; then
-      chgrp "$g" "$n" && { run_bg_plain "$out" --dir "$n" && fail "group-writable (shared group) accepted"
-                           assert_grep 'can be changed by other users' "$out"; }
-      chgrp "$(id -g)" "$n"; break
-    fi
+    if [[ -n $(getent group "$g" | cut -d: -f4) ]]; then shared=$g; break; fi
   done
-  [[ -n ${g:-} ]] || note "no shared group to test the group-writable refusal with"
+  if [[ -n $shared ]]; then
+    chgrp "$shared" "$n" || fail "chgrp"
+    run_bg_plain "$out" --dir "$n" && fail "group-writable (shared group) accepted"
+    assert_grep 'can be changed by other users' "$out"
+    chgrp "$(id -g)" "$n"
+  else
+    note "you belong to no group with other members: group-writable refusal not tested"
+  fi
   chmod 0755 "$n"
   XDG_SESSION_TYPE=x11 run_bg_plain "$out" --dir "$n" && fail "X11 accepted"; assert_grep 'X11 session' "$out"
   WAYLAND_DISPLAY=wayland-9 run_bg_plain "$out" --dir "$n" && fail "no Wayland accepted"
