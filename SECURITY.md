@@ -44,7 +44,7 @@ compositor.
 | `/etc` | an empty read-only folder with only an allow-list of entries (users and groups, name resolution, certificates, fonts, time zone, locale, linker cache, ssh and git config, graphics and audio config ...). Nothing likely to hold secrets (package repository config, `environment`, `fstab`, `netrc`, `profile.d`, ...). More per app with `ETC_EXTRA=( ... )` in `sandbox.conf`; absolute paths and `..` are ignored. |
 | `/etc/machine-id` | not the host's: a stable ID derived from it and the app folder's path |
 | `/sys` | read-only, only `block`, `bus`, `class`, `dev`, `devices` (what device detection and the GPU need) |
-| `/proc` | the sandbox's own PID namespace. `/proc/keys` and `/proc/key-users` are replaced by empty files. |
+| `/proc` | the sandbox's own PID namespace. `/proc/keys` still lists the names (descriptions) of keys in your keyrings; their contents can't be read (see section 4). |
 | `/dev` | a minimal set; plus `/dev/dri` and NVIDIA devices if GPU access is on |
 | `/tmp`, `/var`, `/run` | empty, private, in memory. The runtime folder (`XDG_RUNTIME_DIR`) is mode 0700. |
 | `$HOME` | the app folder's `home/`, writable |
@@ -62,18 +62,25 @@ Nothing else of your home folder or file system is visible.
   desktop theme, launch feedback). Tokens and other host variables are not passed
   on.
 - **File descriptors**: every sandbox is started through a small launcher that
-  closes all file descriptors except the ones bwrap itself consumes. The
-  script's own lock files and its Wayland helper pipe never reach the sandbox.
+  closes all file descriptors except the ones bwrap itself consumes and, with
+  the isolated network, the read end of the start-gate pipe, which the start
+  gate inside closes before anything else runs. The script's own lock files and
+  its Wayland helper pipe never reach the sandbox. The launcher also dies with
+  the script (parent-death signal), so a sandbox can't start without it.
 - **Kernel keyring**: a seccomp filter makes `keyctl`, `add_key` and
   `request_key` fail with EPERM. It covers 64-bit, x32 and 32-bit (compat)
   calls. Without it the sandbox would share your session keyring, and keys there
   and in your user keyring could be read by ID. An unexpected architecture is
   killed. The script supports x86_64 and aarch64 hosts and refuses to run on
   others. Programs that keep credentials in the keyring (for example Kerberos
-  `KEYRING:` caches) don't work inside.
+  `KEYRING:` caches) don't work inside. Key *names* stay visible in
+  `/proc/keys`; masking that file would stop anything inside from mounting a
+  fresh `/proc` (nested sandboxes and containers), so it is left alone.
 - **Nested user namespaces stay allowed.** Chromium/Electron apps need them for
-  their own sandbox. The filter blocks no namespace, `seccomp()` or `prctl`
-  calls, and stacks with the app's own seccomp filters.
+  their own sandbox. Tools inside can also create PID namespaces with their own
+  `/proc` (for example bubblewrap or `unshare --mount-proc`). The filter blocks no
+  namespace, `seccomp()` or `prctl` calls, and stacks with the app's own seccomp
+  filters.
 - No D-Bus, so no desktop notifications, portals, or opening links in your
   browser from the app. The session bus can start host programs through
   systemd. Link openers started inside are ended, so they don't keep the sandbox
@@ -134,7 +141,7 @@ them as hostile:
 
 - **Nothing from the app folder is ever executed on the host.** A newly dropped
   AppImage is identified inside a throwaway sandbox (no network, no home, nothing
-  persistent, the same seccomp filter).
+  persistent, the same seccomp filter, the same allow-listed `/etc`).
 - Menu name, categories and icon are extracted inside the sandbox. They come
   out only as data on stdout and are validated on the host: character
   allow-lists, size caps, a PNG signature check, a restricted SVG check. The
@@ -148,8 +155,11 @@ them as hostile:
   is allowed only for your own private group. Values are written with
   `printf %q`, and hand-written lines are kept as they are. The folder may not be
   `$HOME`, `/`, or inside another sandbox folder.
-- Accepted AppImages are timestamped and moved while they are still in the
-  top folder, which the app can't write. Symlinks in `app/` are ignored.
+- Accepted AppImages are moved with an explicit destination name: a name the
+  app planted in `app/` (even a symlink) is replaced, never followed. The newest
+  of the dropped files (by date; same date: by version-aware name order) is
+  timestamped first, while still in the top folder, so it is the one that runs.
+  Symlinks in `app/` are ignored when choosing the AppImage to run.
 - **Output sanitizing**: everything the app prints passes through a filter
   that defangs ESC, C1 controls (in their UTF-8 form) and other control
   characters, before it reaches your terminal or `sandbox.log`. App-chosen file
@@ -170,8 +180,9 @@ them as hostile:
   `--install-desktop` and similar commands hold a shared lock. `--uninstall`
   needs both locks exclusively, so it never runs while anything uses the folder.
 - **Stopping**: TERM, INT or HUP to the script (or `--stop`, or logging out)
-  asks every process in the sandbox to quit, waits `STOP_GRACE` seconds (default
-  10), then kills the sandbox. bubblewrap itself ignores these signals, so a
+  asks every process in the sandbox's own PID namespace to quit (processes in
+  nested PID namespaces, such as Chromium's, end with their parents), waits
+  `STOP_GRACE` seconds (default 10), then kills the sandbox. bubblewrap itself ignores these signals, so a
   logout's "TERM to everything" doesn't kill the app mid-shutdown.
 - After the app exits, the sandbox stays while any of its processes remain. That
   lets self-updaters relaunch the new version. `--stop` ends a sandbox that has
@@ -192,7 +203,8 @@ them as hostile:
 - The folder ownership check ignores ACLs and doesn't look at parent folders.
 - With ssh-agent forwarding, the app can add and remove agent keys.
 - `/usr` (including `/usr/local`) is fully visible. `/sys/class/net` shows the
-  host's network interface names.
+  host's network interface names. `/proc/keys` shows the names of keys in your
+  session and user keyrings (not their contents).
 - A focused app window can read the clipboard.
 - `--shell` output reaches your terminal unfiltered (it is a real pseudo-terminal
   by design). Programs in `home/` that you run in such a shell are

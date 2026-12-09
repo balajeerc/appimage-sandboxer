@@ -1,0 +1,180 @@
+# appimage-sandbox.sh
+
+Run an AppImage inside a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox, with one folder per app. The app sees only its own folder: its
+AppImage(s) in `app/` and its home folder in `home/`. Nothing else of your files
+is visible to it. Its self-updates keep working, it gets a Wayland window, and
+by default it gets internet access but can't reach services on your own
+computer's localhost.
+
+It is a single bash script. The app is never started on your computer directly,
+only inside the sandbox.
+
+## Requirements
+
+- Linux with a **Wayland** session (KDE Plasma is what it is developed on). X11
+  sessions are refused.
+- **bubblewrap 0.12.0 or newer**, or an older build with the CVE-2026-87766 fix
+  backported (the script tests for the bug itself and then asks whether to allow
+  that build). A `bwrap` in `/usr/local/bin` is preferred over the
+  distribution's. On Ubuntu, bubblewrap needs an AppArmor profile that allows
+  user namespaces.
+- **pasta** (package `passt`), even if you choose the shared network.
+- **python3** from your distribution (under `/usr`), and util-linux (`flock`,
+  `script`).
+- An x86_64 or aarch64 computer.
+
+## Install
+
+Copy the script somewhere on your `PATH` and make it executable:
+
+```
+install -m 0755 appimage-sandbox.sh ~/.local/bin/
+```
+
+## First run
+
+Make a folder for the app, put its AppImage in it, and run the script there:
+
+```
+mkdir -p ~/Apps/myapp && cd ~/Apps/myapp
+mv ~/Downloads/MyApp-*.AppImage .
+appimage-sandbox.sh
+```
+
+The script identifies the app inside a throwaway sandbox and asks whether to
+create the sandbox. It then asks these questions; Enter keeps the value shown
+in brackets:
+
+1. **Name** shown in the app menu and in notifications.
+2. **ssh-agent**: forward your agent, so the app can log in to servers with
+   the keys loaded in it (it can use them, not copy them).
+3. **Audio**: playback *and* microphone.
+4. **GPU acceleration**.
+5. **Extra arguments** passed to the app on every launch.
+6. **Network**: isolated (recommended) or shared (see below).
+
+The answers go into `sandbox.conf` in the folder. The script then offers to add
+the app to your app menu, and starts it.
+
+## Everyday use
+
+```
+appimage-sandbox.sh                   start the app of the current folder
+appimage-sandbox.sh -- ARGS           start it with extra arguments (they go after --)
+appimage-sandbox.sh --dir DIR ...     use DIR instead of the current folder (any command)
+appimage-sandbox.sh --configure       answer the setup questions again
+appimage-sandbox.sh --shell [ARGS]    a bash shell in a separate sandbox with the same
+                                      folders and settings (it can't see the app's
+                                      processes or its localhost); ARGS go to bash,
+                                      e.g. --shell -c 'ls ~'
+appimage-sandbox.sh --stop            stop the running app, and anything it left running
+                                      in its sandbox (--shell sessions are left open)
+appimage-sandbox.sh --install-desktop    add it to the app menu
+appimage-sandbox.sh --uninstall-desktop  remove it from the app menu
+appimage-sandbox.sh --uninstall       remove this app's sandbox (asks first; can keep
+                                      the AppImage and/or its data)
+appimage-sandbox.sh --add-ssh-host HOST   let the app ssh to HOST the way you do
+appimage-sandbox.sh --help            the same summary
+```
+
+Unknown options are refused. Options meant for the app go after `--`.
+
+`--add-ssh-host HOST` copies into `home/.ssh` the settings ssh uses for HOST
+(from your `~/.ssh/config`), the *public* halves of its keys and the server's
+`known_hosts` lines. Private keys are never copied: the app uses them through
+your ssh-agent, so turn on agent forwarding (`--configure`) and keep the key
+loaded (`ssh-add`). Run it again to update the entry.
+
+The menu entry runs `appimage-sandbox.sh --dir <folder>`. If you move the
+folder, run `--install-desktop` again in its new place. Starting the old entry
+shows a notification with the command that removes it.
+
+## The app folder
+
+```
+sandbox.conf    your answers, and which app this folder belongs to (APP_ID)
+app/            the AppImage(s); the app can write here, so self-updates work
+home/           the app's $HOME: its settings, caches, logins, anything it saves
+icon.png/.svg   the menu icon
+sandbox.log     the app's output when started from the menu
+```
+
+One app per folder. A new AppImage dropped into the folder is moved into `app/`
+on the next start if it is the same app (an update). AppImages of other apps
+are left where they are, with a notice. The newest AppImage in `app/` is the one
+that runs.
+
+Never start an AppImage from `app/` directly: the app can rewrite it. Always go
+through the script.
+
+## Network
+
+- **Isolated** (default): the app has its own network, connected to the
+  internet through pasta. It can reach websites, APIs, its update server, other
+  machines over ssh, and devices on your local network. It can't reach programs
+  on your computer that listen only on `localhost` (databases, development
+  servers, local admin APIs ...), and nothing can connect in to it. If the
+  network can't be set up, the app doesn't start.
+- **Shared**: your computer's network as it is. The app can reach everything on
+  `localhost`, and also your computer's "abstract" sockets, which can include
+  XWayland's X11 socket. Choose this only for an app that really needs to talk to
+  something running on your computer.
+
+Change it with `--configure`.
+
+## Updates
+
+Self-updating apps (for example Electron apps using electron-updater) replace
+their AppImage in `app/` and restart themselves. The sandbox stays up while the
+new version starts. You can also drop a newer AppImage of the same app into
+the folder; it is picked up on the next start.
+
+## Settings you can add by hand
+
+`sandbox.conf` is a bash file. `--configure` updates only the answers to its
+questions and keeps everything else you write there:
+
+```
+ETC_EXTRA=( krb5.conf )    more of /etc for this app (names inside /etc; patterns allowed)
+STOP_GRACE=10              seconds the app gets to quit when stopped, before it is killed
+WAYLAND_UNRESTRICTED=1     give the app the desktop's own Wayland socket (it can then read
+                           the clipboard at any time); only if the desktop can't provide a
+                           restricted one
+CATEGORIES="Development;"  app menu categories
+```
+
+## Troubleshooting
+
+- **Nothing happens when started from the menu**: look at `sandbox.log` in the
+  app folder. Messages also appear as desktop notifications (if `notify-send`
+  is installed).
+- **"... is already running"**: something the app started is probably still
+  running in its sandbox, even if there is no window. Stop it with
+  `appimage-sandbox.sh --dir <folder> --stop`.
+- **A tool inside complains about a missing file in `/etc`**: the sandbox sees
+  only part of your `/etc`. Add the entry with `ETC_EXTRA=( name )` in
+  `sandbox.conf`.
+- **"refusing to hand the app the desktop's own socket"**: your desktop doesn't
+  offer restricted Wayland sockets (`wp_security_context_v1`). See
+  `WAYLAND_UNRESTRICTED` above and what it costs.
+- **"bubblewrap ... is older than 0.12.0"**: update bubblewrap. If your
+  distribution backports security fixes and the script's escape test passed,
+  you can allow that build (the script asks, or set `BWRAP_ALLOW_BACKPORT=1`).
+- **Look around inside**: `appimage-sandbox.sh --shell` gives you a shell with the
+  app's home folder and settings.
+
+## Security
+
+The sandbox gives the app its own namespaces, a minimal view of the file system,
+no X11, no D-Bus, no access to the kernel keyring, a restricted Wayland socket
+and (by default) no access to your computer's localhost. The script never runs
+the app's files on your computer. It also knows what it doesn't protect against
+(for example kernel bugs, or the app reading the clipboard while its window has
+focus). [SECURITY.md](SECURITY.md) explains every choice and the accepted
+trade-offs.
+
+## Tests
+
+`tests/run.sh` runs scenario tests against stand-in AppImages in a scratch
+folder; [tests/README.md](tests/README.md) explains what they need and cover.
