@@ -660,13 +660,15 @@ t_wayland_context() {   # Patch A
   d=$(new_folder wl); make_sandbox "$d"
   cmd_file "$d" 'echo "GLOBALS $(/usr/bin/python3 "$APPDIR/wl-globals.py" | tr "\n" " ")"; : >"$HOME/started"; [ -e "$HOME/hold" ] && sleep 30; true'
   : >"$S/empty"
+  n0=$(grep -c context-closed "$S/comp.log")
   run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch"
   assert_grep '^GLOBALS .*wl_compositor' "$S/out"
   assert_no_grep '^GLOBALS .*(ext_data_control|wp_security_context)' "$S/out" "privileged globals visible"
   /usr/bin/python3 "$HERE/wl-globals.py" >"$S/direct"
   assert_grep ext_data_control_manager_v1 "$S/direct"
   assert_grep 'context-created engine=appimage-sandbox app_id=Standin' "$S/comp.log"
-  [[ $(tail -n 3 "$S/comp.log" | grep -c context-closed) -ge 1 ]] || fail "context not closed after exit"
+  # the compositor sees the hangup asynchronously
+  wait_for 10 test "$(grep -c context-closed "$S/comp.log")" -gt "$n0" || fail "context not closed after exit"
   # SIGKILL of the script: the compositor still gets its hangup
   n0=$(grep -c context-closed "$S/comp.log")
   : >"$d/home/hold"; rm -f "$d/home/started"
