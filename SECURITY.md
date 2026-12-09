@@ -66,7 +66,11 @@ Nothing else of your home folder or file system is visible.
   the isolated network, the read end of the start-gate pipe, which the start
   gate inside closes before anything else runs. The script's own lock files and
   its Wayland helper pipe never reach the sandbox. The launcher also dies with
-  the script (parent-death signal), so a sandbox can't start without it.
+  the script (parent-death signal). For the app and `--shell` it also checks
+  that the script is still there before starting bwrap, so those sandboxes can't
+  start without it. The short helper sandboxes (identifying an AppImage, reading
+  its menu data, `--add-ssh-host`) only get the death signal and end on their
+  own.
 - **Kernel keyring**: a seccomp filter makes `keyctl`, `add_key` and
   `request_key` fail with EPERM. It covers 64-bit, x32 and 32-bit (compat)
   calls. Without it the sandbox would share your session keyring, and keys there

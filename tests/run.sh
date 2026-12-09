@@ -157,6 +157,22 @@ t_update_older_mtime() {   # R6: a dropped newer version with an older mtime win
   assert_grep 'standin Standin version 1.10 ' "$S/out"
   [[ -f $d/app/Standin-1.10.AppImage && ! -L $d/app/Standin-1.10.AppImage ]] || fail "planted symlink not replaced"
   [[ -z $(ls -A "$S/planted") ]] || fail "moved into the planted symlink's target"
+  # a file name with a newline: still chosen correctly, no stray file created (MR-F-027)
+  standin "$d/Standin-3.0"$'\n'"x.AppImage" --version 3.0
+  standin "$d/Standin-2.5.AppImage" --version 2.5; touch -d '2020-01-01' "$d/Standin-2.5.AppImage"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 3"
+  assert_grep 'standin Standin version 3.0 ' "$S/out"
+  [[ ! -e $d/Standin-3.0 && -z $(compgen -G "$d/*.AppImage") ]] || { ls -la "$d"; fail "stray or leftover file in the folder"; }
+  # a folder in app/ with the dropped file's name: reported, and the installed version still runs (FR-F-009)
+  mkdir "$d/app/Standin-4.0.AppImage"
+  standin "$d/Standin-4.0.AppImage" --version 4.0
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch with a folder in the way"; }
+  assert_grep "couldn't move Standin-4.0.AppImage into app/.*in the way" "$S/out"
+  assert_grep 'standin Standin version 3.0 ' "$S/out"
+  [[ -f $d/Standin-4.0.AppImage ]] || fail "dropped file lost"
+  : >"$TEST_NOTIFY_LOG"
+  run_bg_plain "$S/out" --dir "$d" || fail "menu-style launch with a folder in the way"
+  assert_grep "couldn't move Standin-4.0.AppImage" "$TEST_NOTIFY_LOG" "not shown as a notification"
 }
 
 t_other_app_refused() {

@@ -167,7 +167,8 @@ CATEGORIES="Development;"  app menu categories
 ## Security
 
 The sandbox gives the app its own namespaces, a minimal view of the file system,
-no X11, no D-Bus, no access to the kernel keyring, a restricted Wayland socket
+no X11, no D-Bus, no use of the kernel keyring (keyring calls are refused; key
+names stay visible in `/proc/keys`, their contents don't), a restricted Wayland socket
 and (by default) no access to your computer's localhost. The script never runs
 the app's files on your computer. It also knows what it doesn't protect against
 (for example kernel bugs, or the app reading the clipboard while its window has

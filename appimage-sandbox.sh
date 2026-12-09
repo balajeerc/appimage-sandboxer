@@ -687,7 +687,6 @@ fi
 # A private folder for this run's temporary files (removed on exit).
 WORK="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/appimage-sandbox.XXXXXX")"
 CLEANUP+=("$WORK")
-: >"$WORK/empty"; chmod 0444 "$WORK/empty"
 
 # --- seccomp: no kernel keyring inside the sandbox ------------------------------------------
 # The sandbox would otherwise share your session keyring: keys there (and in your
@@ -774,8 +773,8 @@ if setsid:
 try:
     import ctypes
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)   # PR_SET_PDEATHSIG
-except (OSError, AttributeError):
-    pass
+except (ImportError, OSError, AttributeError):
+    pass                     # no ctypes: bwrap --die-with-parent covers it once bwrap runs
 if parent is not None and os.getppid() != parent:
     sys.exit(1)
 for fd in [int(f) for f in os.listdir("/proc/self/fd")]:
@@ -1571,13 +1570,20 @@ done
 # move names its destination explicitly (-T): a name the app planted in app/ is
 # replaced, never followed.
 accept_dropped() {
-  local f newest=""
+  local f m newest="" best=-1 ties=()
   (( ${#accepted[@]} > 0 )) || return 0
-  newest=$(for f in "${accepted[@]}"; do printf '%s\t%s\n' "$(stat -c %Y -- "$f")" "$f"; done |
-           sort -t $'\t' -k1,1n -k2,2V | tail -n 1 | cut -f2-)
-  touch -- "$newest"
+  for f in "${accepted[@]}"; do              # file names may contain anything, even newlines
+    m=$(stat -c %Y -- "$f")
+    if (( m > best )); then best=$m; ties=("$f")
+    elif (( m == best )); then ties+=("$f"); fi
+  done
+  newest=$(printf '%s\0' "${ties[@]}" | sort -zV | tail -z -n 1 | tr -d '\0')
+  touch -c -- "$newest"
   for f in "${accepted[@]}"; do
-    mv -fT -- "$f" "$APP_DIR/${f##*/}"
+    if ! mv -fT -- "$f" "$APP_DIR/${f##*/}" 2>/dev/null; then
+      notify "couldn't move $(printable "${f##*/}") into app/: something with that name is in the way there (app/$(printable "${f##*/}")). Remove it, then start again; starting the version already installed."
+      continue
+    fi
     echo "sandbox: added $(printable "$(basename "$f")") to app/ (same app: $APP_ID)" >&2
   done
 }
