@@ -53,8 +53,9 @@
 # "sandboxed" (wp_security_context_v1, the mechanism Flatpak uses), not the
 # desktop's own socket. Copy and paste work the normal way (while its window
 # has focus); clipboard-manager style access at any time is the desktop's to
-# refuse (KWin does from 6.8; setup tells you if your desktop doesn't). If the desktop can't provide such a socket the script refuses to
-# run, unless you put WAYLAND_UNRESTRICTED=1 in sandbox.conf.
+# refuse: KWin does from 6.8 (setup warns about older KWin). If the desktop
+# can't provide such a socket the script refuses to run, unless you put
+# WAYLAND_UNRESTRICTED=1 in sandbox.conf.
 # Network: "isolated" (default) = its own network with full internet access,
 # but services on this computer's localhost (127.0.0.1) are out of reach;
 # "shared" = this computer's network as is. pasta (package passt) must be
@@ -87,6 +88,9 @@ DNS_FORWARD_ADDR=169.254.1.1   # isolated network: DNS queries to this address g
 ETC_EXTRA=()            # more of /etc for this app, on top of ETC_ALLOW (see etc_args),
                         # e.g. ETC_EXTRA=( krb5.conf profile.d )
 STOP_GRACE=10           # seconds between "please quit" (TERM) and kill when stopping
+# Setup's KWin version check runs kwin_wayland only from under this folder. Only
+# the test harness changes it (environment); readonly, so sandbox.conf can't.
+readonly KWIN_TRUSTED_PREFIX=${APPIMAGE_SANDBOX_TEST_KWIN_PREFIX:-/usr/}
 DEFAULT_STOP_GRACE=$STOP_GRACE
 # The keys write_conf manages; every other line of sandbox.conf is kept as written.
 MANAGED_KEYS=(APP_ID NAME SSH_AGENT AUDIO GPU NETWORK EXTRA_ARGS BWRAP_ALLOW_BACKPORT)
@@ -536,15 +540,18 @@ EOF
 # 6.8 still offers the clipboard-manager protocol (data control) to sandboxed
 # clients, so the restricted Wayland socket doesn't keep the app from reading
 # the clipboard at any time there. Only in a KDE session, and only from the
-# version kwin_wayland (on your PATH, outside the app folder) reports; says
-# nothing if that can't be found or read.
+# version kwin_wayland reports (found on your PATH, run only if it really lives
+# under /usr, with a 5 s limit); says nothing if that can't be found or read.
+# A version like "6.8" counts as 6.8.0.
 warn_old_kwin_clipboard() {
   local kwin ver
   [[ $WAYLAND_UNRESTRICTED != 1 && :${XDG_CURRENT_DESKTOP:-}: == *:[Kk][Dd][Ee]:* ]] || return 0
   kwin=$(command -v kwin_wayland) || return 0
-  [[ $kwin == /* && $kwin != "$DIR"/* ]] || return 0
-  ver=$("$kwin" --version </dev/null 2>/dev/null 6>&- 8>&- 9>&- | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1) || true
+  kwin=$(readlink -f -- "$kwin") || return 0
+  [[ $kwin == "$KWIN_TRUSTED_PREFIX"* && -x $kwin ]] || return 0
+  ver=$(timeout 5 "$kwin" --version </dev/null 2>/dev/null 6>&- 8>&- 9>&- | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1) || true
   [[ -n $ver ]] || return 0
+  [[ $ver == *.*.* ]] || ver+=.0
   [[ $(printf '%s\n' 6.8.0 "$ver" | sort -V | head -n1) != 6.8.0 ]] || return 0
   cat <<EOF
 

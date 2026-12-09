@@ -104,14 +104,17 @@ Nothing else of your home folder or file system is visible.
   clipboard-manager protocol (`ext_data_control_manager_v1`: read and replace
   the clipboard at any time, without focus) from sandboxed clients. KWin before
   6.8 still offers it through the restricted socket, so there the app *can* read
-  and replace the clipboard at any time. On those versions the restricted socket
-  still hides the security-context manager itself, so the app can't make
-  sockets of its own. Which other privileged protocols (window management, fake
-  input, screencasting ...) are hidden also depends on the version. To see what
+  and replace the clipboard at any time. What older versions still hide was
+  checked only for one thing: on a KWin 6.6 desktop the restricted socket hid
+  the security-context manager (so the app can't make sockets of its own), and
+  KWin 6.7.0's source refuses `wp_security_context_manager_v1` to clients with a
+  security-context app id. Which other privileged protocols (window management,
+  fake input, screencasting ...) are hidden depends on the version. To see what
   the app is offered: `appimage-sandbox.sh --shell -c wayland-info` (if
   `wayland-info` is installed). In a KDE session, first-run setup and
-  `--configure` read the version from `kwin_wayland --version` and warn if it is
-  older than 6.8. Nothing is checked or changed at launch.
+  `--configure` read the version from `kwin_wayland --version` (only a
+  `kwin_wayland` that resolves to a file under `/usr`, with a 5 s limit) and warn
+  if it is older than 6.8. Nothing is checked or changed at launch.
 - If the compositor can't provide such a socket, the app does not start.
   `WAYLAND_UNRESTRICTED=1` in `sandbox.conf` gives it the desktop's own socket
   instead; it can then use every privileged protocol, including the clipboard

@@ -714,40 +714,59 @@ t_wayland_context() {   # Patch A
 }
 
 t_clipboard_warning() {   # setup-time KWin version check (data control before KWin 6.8)
-  local d a=() v
-  mkdir -p "$S/kwin-old" "$S/kwin-new" "$S/kwin-bad"
-  printf '#!/bin/sh\necho "kwin 6.4.5"\n' >"$S/kwin-old/kwin_wayland"
+  local d a=() v t0
+  for v in old new two bad slow; do mkdir -p "$S/kwin-$v"; done
+  # what a KWin 6.6 desktop prints: version on stdout, Qt noise on stderr
+  printf '#!/bin/sh\necho "kwin 6.6.7"\necho "QThreadStorage: entry 1 destroyed before end of thread 0x1" >&2\necho "QThreadStorage: entry 0 destroyed before end of thread 0x1" >&2\n' \
+    >"$S/kwin-old/kwin_wayland"
   printf '#!/bin/sh\necho "kwin 6.8.0"\n' >"$S/kwin-new/kwin_wayland"
+  printf '#!/bin/sh\necho "kwin 6.8"\n' >"$S/kwin-two/kwin_wayland"
   printf '#!/bin/sh\necho "kwin: unknown"; exit 1\n' >"$S/kwin-bad/kwin_wayland"
+  printf '#!/bin/sh\nsleep 30; echo "kwin 6.6.7"\n' >"$S/kwin-slow/kwin_wayland"
   chmod 755 "$S"/kwin-*/kwin_wayland
-  # first run, KDE session with KWin 6.4: warned
+  # the fakes live in scratch: let the check trust that folder (test-only variable)
+  export APPIMAGE_SANDBOX_TEST_KWIN_PREFIX=$S/kwin-
+  # first run, KDE session with KWin 6.6.7: warned
   d=$(new_folder clip-first); standin "$d/Standin-1.0.AppImage"
   [[ $BACKPORT == 1 ]] && a+=(y)
   a+=("" "" n n n "" n n)
   answers "$S/ans" "${a[@]}"
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" ||
     { cat "$S/out"; fail "first run"; }
-  assert_grep 'Note about the clipboard: this desktop runs KWin 6.4.5' "$S/out" "no warning at first-run setup"
+  assert_grep 'Note about the clipboard: this desktop runs KWin 6.6.7' "$S/out" "no warning at first-run setup"
+  assert_no_grep 'QThreadStorage' "$S/out"
   # --configure: warned
   answers "$S/ans" "" "" "" "" "" "" n
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure"
   assert_grep 'Note about the clipboard' "$S/out" "no warning at --configure"
   # a normal launch: no version check, no warning
   : >"$S/empty"
-  printf '#!/bin/sh\n: >"%s/kwin-ran"; echo "kwin 6.4.5"\n' "$S" >"$S/kwin-old/kwin_wayland"
+  printf '#!/bin/sh\n: >"%s/kwin-ran"; echo "kwin 6.6.7"\n' "$S" >"$S/kwin-old/kwin_wayland"
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch"
   assert_grep 'standin Standin version' "$S/out"
   assert_no_grep 'clipboard' "$S/out" "warning at launch"
   [[ ! -e $S/kwin-ran ]] || fail "kwin_wayland was run at launch"
-  # no warning: KWin 6.8, unreadable version, no kwin_wayland, not a KDE session
-  for v in kwin-new kwin-bad; do
-    XDG_CURRENT_DESKTOP=KDE PATH="$S/$v:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure ($v)"
-    assert_no_grep 'Note about the clipboard' "$S/out" "warning with $v"
+  # a kwin_wayland that doesn't resolve under the trusted folder is never run (MR-F-031)
+  APPIMAGE_SANDBOX_TEST_KWIN_PREFIX=/usr/ XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" \
+    run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure (untrusted kwin)"
+  [[ ! -e $S/kwin-ran ]] || fail "a kwin_wayland outside /usr was run"
+  assert_no_grep 'Note about the clipboard' "$S/out"
+  mkdir -p "$S/kwin-link"; ln -sf "$S/kwin-old/kwin_wayland" "$S/kwin-link/kwin_wayland"
+  APPIMAGE_SANDBOX_TEST_KWIN_PREFIX=$S/kwin-link/ XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-link:$PATH" \
+    run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure (symlinked kwin)"
+  [[ ! -e $S/kwin-ran ]] || fail "a symlink in a trusted folder led to a kwin_wayland outside it"
+  # no warning: KWin 6.8.0, "6.8", unreadable version, a hanging kwin_wayland (5 s limit)
+  for v in new two bad slow; do
+    t0=$SECONDS
+    XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-$v:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure ($v)"
+    assert_no_grep 'Note about the clipboard' "$S/out" "warning with kwin-$v"
+    (( SECONDS - t0 < 20 )) || fail "--configure took $((SECONDS - t0))s with kwin-$v"
   done
+  # no kwin_wayland at all; not a KDE session
   XDG_CURRENT_DESKTOP=KDE PATH=$(filtered_path nokwin kwin_wayland) run_tty "$S/out" "$S/ans" -- --dir "$d" --configure ||
     fail "--configure (no kwin_wayland)"
   assert_no_grep 'Note about the clipboard' "$S/out" "warning without kwin_wayland"
-  XDG_CURRENT_DESKTOP=GNOME PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure (GNOME)"
+  XDG_CURRENT_DESKTOP=GNOME PATH="$S/kwin-new:$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure (GNOME)"
   assert_no_grep 'Note about the clipboard' "$S/out" "warning outside KDE"
 }
 
