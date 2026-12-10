@@ -1066,13 +1066,44 @@ echo "HOMELS $(ls ~ | tr "\n" " ")"'
   rm -rf "$dl" "$HOME/dl2" "$HOME/elsewhere.txt"
 }
 
+t_exit_logging() {   # sandbox.log says how the app ended: exit status, signal, --stop
+  local d pid log
+  d=$(new_folder exitlog); make_sandbox "$d"; log=$d/sandbox.log
+  cmd_file "$d" 'exit 3'
+  run_bg_plain "$S/out" --dir "$d"
+  assert_grep '^sandbox: [0-9-]+ [0-9:]+ the app exited \(status 3\)$' "$log"
+  assert_grep '^=== [0-9-]+ [0-9:]+ sandbox ended \(status 3\)$' "$log"
+  cmd_file "$d" 'kill -KILL $$'
+  run_bg_plain "$S/out" --dir "$d"
+  assert_grep 'the app was ended by signal KILL \(status 137\)$' "$log"
+  # --stop: the request, the signal the script got, and the app's end, in that order
+  cmd_file "$d" ': >"$HOME/started"; exec sleep 1000'
+  rm -f "$d/home/started"
+  "$SCRIPT" --dir "$d" </dev/null >/dev/null 2>&1 & pid=$!; BG+=("$pid")
+  wait_for 20 test -e "$d/home/started" || fail "app didn't start"
+  "$SCRIPT" --dir "$d" --stop </dev/null >"$S/out" 2>&1 || { cat "$S/out"; fail "--stop"; }
+  wait "$pid"
+  tail -n 5 "$log" >"$S/tail"
+  assert_grep '^=== .* --stop requested$' "$S/tail"
+  assert_grep '^sandbox: .* received SIGTERM: asking the app to quit \(up to 5s\)$' "$S/tail"
+  assert_grep 'the app was ended by signal TERM \(status 143\)$' "$S/tail"
+  assert_grep '^=== .* sandbox ended \(status 143\)$' "$S/tail"
+  [[ $(grep -o -e '--stop requested' -e 'received SIGTERM' -e 'ended by signal TERM' "$S/tail" | tr '\n' '|') == "--stop requested|received SIGTERM|ended by signal TERM|" ]] ||
+    { cat "$S/tail"; fail "log lines out of order"; }
+  # in a terminal: the app's end is shown there too
+  cmd_file "$d" 'exit 0'
+  : >"$S/empty"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "tty launch"; }
+  assert_grep 'the app exited \(status 0\)$' "$S/out"
+}
+
 # =============================== runner ===============================================
 ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two_apps_new_folder
      refusals mistyped_option app_view shell identify_and_extractor install_desktop_exec self_update
      uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
-     network_typo downloads)
+     network_typo downloads exit_logging)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()

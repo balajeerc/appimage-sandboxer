@@ -200,6 +200,14 @@ STOPPING=0              # 1 = a stop was requested (signal)
 STOP_SIG=0
 GOT_SIGNAL=0
 PID_FILE=""
+# Why the app ended, for sandbox.log (or the terminal). Builtins only: also used
+# in signal traps.
+log_event() {   # log_event MESSAGE
+  local now
+  printf -v now '%(%F %T)T' -1
+  printf 'sandbox: %s %s\n' "$now" "$1" >&2 2>/dev/null || true
+}
+signal_name() { case $1 in 1) echo HUP ;; 2) echo INT ;; 15) echo TERM ;; *) echo "$1" ;; esac; }
 # shellcheck disable=SC2329  # on_exit and on_signal are run by traps
 on_exit() {
   local rc=$?
@@ -220,13 +228,18 @@ on_signal() {   # on_signal NUMBER
   local n=$1 child="" ns="" info="" p i pids=()
   GOT_SIGNAL=1
   if [[ -z $BWRAP_PID ]]; then exit $((128 + n)); fi
-  if (( STOPPING )); then kill_child "$BWRAP_PID" KILL; return 0; fi
+  if (( STOPPING )); then
+    log_event "received SIG$(signal_name "$n") again: killing the sandbox now"
+    kill_child "$BWRAP_PID" KILL; return 0
+  fi
   STOPPING=1; STOP_SIG=$n
+  log_event "received SIG$(signal_name "$n"): asking the app to quit (up to ${STOP_GRACE}s)"
   if [[ -n $INFO_FILE ]]; then read -r -d '' info <"$INFO_FILE" || true; fi
   if [[ $info =~ \"child-pid\":\ *([0-9]+) ]]; then child=${BASH_REMATCH[1]}; fi
   if [[ $info =~ \"pid-namespace\":\ *([0-9]+) ]]; then ns=${BASH_REMATCH[1]}; fi
   if [[ -z $child || -z $ns ]]; then
     # Still starting: nothing in there has had a chance to set up a TERM handler.
+    log_event "the sandbox was still starting: killing it"
     kill_child "$BWRAP_PID" KILL
     return 0
   fi
@@ -251,7 +264,7 @@ trap on_exit EXIT
 trap 'on_signal 15' TERM
 trap 'on_signal 2' INT
 trap 'on_signal 1' HUP
-trap 'GOT_SIGNAL=1; kill_child "$BWRAP_PID" KILL' USR1
+trap 'GOT_SIGNAL=1; log_event "the app did not quit within ${STOP_GRACE}s: killing the sandbox"; kill_child "$BWRAP_PID" KILL' USR1
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 desktop_file_for() {   # desktop_file_for DIR -> path of its menu entry
@@ -422,6 +435,8 @@ if [[ $MODE == stop ]]; then
     die "$LABEL is running, but its process couldn't be found (started by an older version of $ME?). Close it; if it has no window, log out and back in."
   fi
   echo "Stopping $LABEL (it gets up to $STOP_GRACE seconds to quit)..."
+  # Noted in the log, so the stop that follows there has a known cause.
+  if [[ -f $LOG && ! -L $LOG ]]; then echo "=== $(date '+%F %T') --stop requested" >>"$LOG" 2>/dev/null || true; fi
   kill -TERM "$pid" 2>/dev/null || true
   if flock -w $((STOP_GRACE + 5)) 9; then
     echo "Stopped."
@@ -2008,6 +2023,12 @@ else
   "$ai" "$@"
 fi
 rc=$?
+# Why the app ended (the sandbox may stay up for processes it left running).
+if [ "$rc" -gt 128 ] && [ "$rc" -lt 192 ]; then
+  echo "sandbox: $(date "+%F %T") the app was ended by signal $(kill -l $((rc - 128)) 2>/dev/null || echo $((rc - 128))) (status $rc)" >&2
+else
+  echo "sandbox: $(date "+%F %T") the app exited (status $rc)" >&2
+fi
 said=0
 while :; do
   busy=0
@@ -2065,4 +2086,5 @@ args+=(
 )
 rc=0
 run_in_sandbox /bin/sh -c "$inner" sh "$APPIMAGE_IN" "${EXTRA_ARGS[@]}" "$@" </dev/null || rc=$?
+if [[ $LOG_REDIRECTED == 1 ]]; then echo "=== $(date '+%F %T') sandbox ended (status $rc)"; fi
 exit "$rc"

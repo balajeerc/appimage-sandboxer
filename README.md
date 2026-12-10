@@ -105,7 +105,8 @@ sandbox.conf    your answers, and which app this folder belongs to (APP_ID)
 app/            the AppImage(s); the app can write here, so self-updates work
 home/           the app's $HOME: its settings, caches, logins, anything it saves
 icon.png/.svg   the menu icon
-sandbox.log     the app's output when started from the menu
+sandbox.log     the app's output when started from the menu (moved to sandbox.log.old
+                at launch once over 2 MB; one old copy is kept)
 ```
 
 One app per folder. A new AppImage dropped into the folder is moved into `app/`
@@ -175,6 +176,12 @@ CATEGORIES="Development;"  app menu categories
 
 ## Troubleshooting
 
+- **The app closed unexpectedly**: the end of `sandbox.log` says how it ended.
+  `the app exited (status N)` means it quit by itself (status 0: a normal quit,
+  for example its last window was closed); `the app was ended by signal X` means
+  it was killed or crashed; `received SIGTERM` (after `--stop requested`, or
+  from a logout) means it was asked to stop from outside. `sandbox ended` marks
+  when the whole sandbox, including anything the app left running, was gone.
 - **Nothing happens when started from the menu**: look at `sandbox.log` in the
   app folder. Messages also appear as desktop notifications (if `notify-send`
   is installed).
