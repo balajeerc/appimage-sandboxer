@@ -125,11 +125,12 @@ t_first_run() {   # first-run questions, then launch
   local d a=()
   d=$(new_folder first); standin "$d/Standin-1.0.AppImage" --version 1.0
   [[ $BACKPORT == 1 ]] && a+=(y)
-  a+=("" "" n n n "" n n)    # create, name, ssh-agent, audio, gpu, extra args, isolate=n, menu=n
+  a+=("" "" n n n "" n n n)    # create, name, ssh-agent, audio, gpu, extra args, isolate=n, downloads=n, menu=n
   answers "$S/ans" "${a[@]}"
   run_tty "$S/out" "$S/ans" -- --dir "$d" || { cat "$S/out"; fail "first run failed"; }
   assert_grep 'standin Standin version 1.0' "$S/out"
   assert_grep '^NETWORK=shared' "$d/sandbox.conf"
+  assert_grep '^DOWNLOADS=0$' "$d/sandbox.conf"
   [[ -f $d/app/Standin-1.0.AppImage && ! -e $d/Standin-1.0.AppImage ]] || fail "AppImage not moved into app/"
 }
 
@@ -667,7 +668,7 @@ t_tmpdir() {   # R7: app's TMPDIR emptied at launch; a shell's survives
 t_conf_hand_edits() {   # R9
   local d; d=$(new_folder conf); make_sandbox "$d" '# my own comment' 'ETC_EXTRA=( krb5.conf )' \
     'WAYLAND_UNRESTRICTED=1' 'FOO=bar' 'GPU=1'
-  answers "$S/ans" "" "" "" n "" "" n   # name, ssh, audio, gpu=n, extra, isolate (keep), menu=n
+  answers "$S/ans" "" "" "" n "" "" "" n   # name, ssh, audio, gpu=n, extra, isolate (keep), downloads (keep), menu=n
   run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure"; }
   assert_grep '^# my own comment$' "$d/sandbox.conf"
   assert_grep '^ETC_EXTRA=\( krb5.conf \)$' "$d/sandbox.conf"
@@ -677,7 +678,7 @@ t_conf_hand_edits() {   # R9
   assert_grep '^# replaced by appimage-sandbox.sh: GPU=1$' "$d/sandbox.conf"
   [[ $(grep -c '^GPU=' "$d/sandbox.conf") == 1 ]] || fail "more than one GPU= line"
   # non-ASCII extra arguments (FR-F-003)
-  answers "$S/ans2" "" "" "" "" "--title=café" "" n
+  answers "$S/ans2" "" "" "" "" "--title=café" "" "" n
   run_tty "$S/out" "$S/ans2" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure with non-ASCII"; }
   # shellcheck source=/dev/null
   ( source "$d/sandbox.conf"; [[ ${EXTRA_ARGS[0]} == "--title=café" ]] ) || fail "non-ASCII argument not saved"
@@ -795,14 +796,14 @@ t_clipboard_warning() {   # setup-time KWin version check (data control before K
   # first run, KDE session with KWin 6.6.7: warned
   d=$(new_folder clip-first); standin "$d/Standin-1.0.AppImage"
   [[ $BACKPORT == 1 ]] && a+=(y)
-  a+=("" "" n n n "" n n)
+  a+=("" "" n n n "" n n n)
   answers "$S/ans" "${a[@]}"
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" ||
     { cat "$S/out"; fail "first run"; }
   assert_grep 'Note about the clipboard: this desktop runs KWin 6.6.7' "$S/out" "no warning at first-run setup"
   assert_no_grep 'QThreadStorage' "$S/out"
   # --configure: warned
-  answers "$S/ans" "" "" "" "" "" "" n
+  answers "$S/ans" "" "" "" "" "" "" "" n
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || fail "--configure"
   assert_grep 'Note about the clipboard' "$S/out" "no warning at --configure"
   # a normal launch: no version check, no warning
@@ -992,13 +993,86 @@ t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as i
   [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started (NETWORK unset)"
 }
 
+t_downloads() {   # DOWNLOADS=1: your Downloads folder, read+write, for the app and --shell only
+  local d n dl=$HOME/Downloads
+  mkdir -p "$dl"; echo "host file" >"$dl/from-host.txt"
+  echo "not shared" >"$HOME/elsewhere.txt"
+  # --configure: question 7 turns it on
+  d=$(new_folder dl-on); make_sandbox "$d"
+  answers "$S/ans" "" "" "" "" "" "" y n
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure"; }
+  assert_grep "7\. Downloads folder: share YOUR Downloads folder \($dl\)" "$S/out"
+  assert_grep '^DOWNLOADS=1$' "$d/sandbox.conf"
+  assert_grep 'Inside, it is /host/Downloads' "$S/out"
+  # the app: reads, writes, file dialogs' user-dirs.dirs; nothing else of your home
+  cmd_file "$d" 'echo "READ $(cat /host/Downloads/from-host.txt)"
+echo "from app" >/host/Downloads/from-app.txt && echo WROTE
+ls -d ~/Downloads 2>/dev/null && echo IN-HOME
+echo "DIRS $(cat ~/.config/user-dirs.dirs)"
+echo "dirs-change" >~/.config/user-dirs.dirs 2>/dev/null && echo DIRS-WRITABLE
+ls ~/elsewhere.txt 2>/dev/null && echo SEES-HOME
+echo "HOMELS $(ls ~ | tr "\n" " ")"'
+  : >"$S/empty"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch"; }
+  assert_grep '^READ host file$' "$S/out"
+  assert_grep '^WROTE$' "$S/out"
+  [[ $(cat "$dl/from-app.txt" 2>/dev/null) == "from app" ]] || fail "the app's file didn't reach the host Downloads"
+  assert_grep '^DIRS XDG_DOWNLOAD_DIR="/host/Downloads"$' "$S/out"
+  assert_no_grep 'DIRS-WRITABLE|SEES-HOME|IN-HOME' "$S/out"
+  [[ ! -e $d/home/Downloads ]] || fail "a Downloads folder appeared in the app's home"
+  # --shell gets it too
+  "$SCRIPT" --dir "$d" --shell -c 'cat /host/Downloads/from-host.txt' </dev/null >"$S/out" 2>&1 || { cat "$S/out"; fail "shell"; }
+  assert_grep '^host file$' "$S/out"
+  # off: the app's own ~/Downloads, not yours
+  n=$(new_folder dl-off); make_sandbox "$n"
+  cmd_file "$n" 'ls -d /host 2>/dev/null && echo SEES-DOWNLOADS; ls ~/Downloads/from-host.txt 2>/dev/null && echo SEES-DOWNLOADS; echo done'
+  run_tty "$S/out" "$S/empty" -- --dir "$n" || { cat "$S/out"; fail "launch (off)"; }
+  assert_grep '^done$' "$S/out"; assert_no_grep 'SEES-DOWNLOADS' "$S/out"
+  # XDG_DOWNLOAD_DIR from user-dirs.dirs is honoured
+  mkdir -p "$HOME/.config" "$HOME/dl2"; echo "dl2 file" >"$HOME/dl2/x.txt"
+  printf '# test\nXDG_DOWNLOAD_DIR="$HOME/dl2"\n' >"$HOME/.config/user-dirs.dirs"
+  cmd_file "$d" 'echo "LS $(ls /host/Downloads | tr "\n" " ")"'
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch (dl2)"; }
+  assert_grep '^LS x.txt $' "$S/out"
+  # XDG_DOWNLOAD_DIR = your home: not shared, the app still starts
+  printf 'XDG_DOWNLOAD_DIR="$HOME"\n' >"$HOME/.config/user-dirs.dirs"
+  cmd_file "$d" 'ls /host/Downloads/x.txt /host/Downloads/elsewhere.txt 2>/dev/null && echo SHARED; echo done'
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch (home)"; }
+  assert_grep 'not sharing your Downloads folder with Standin: .* is \(or contains\) your home folder' "$S/out"
+  assert_grep '^done$' "$S/out"; assert_no_grep '^SHARED' "$S/out"
+  # an absolute path inside the app folder: not shared
+  mkdir -p "$d/dlin"; printf 'XDG_DOWNLOAD_DIR="%s/dlin"\n' "$d" >"$HOME/.config/user-dirs.dirs"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch (inside)"; }
+  assert_grep 'not sharing .*is inside this app folder' "$S/out"
+  rmdir "$d/dlin"
+  # no Downloads folder: not shared, the app still starts
+  printf 'XDG_DOWNLOAD_DIR="$HOME/missing"\n' >"$HOME/.config/user-dirs.dirs"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch (missing)"; }
+  assert_grep 'not sharing .*no Downloads folder found' "$S/out"; assert_grep '^done$' "$S/out"
+  rm -f "$HOME/.config/user-dirs.dirs"
+  # an app folder inside Downloads is refused, before its sandbox.conf is read
+  n=$dl/inside; mkdir -p "$n"; chmod 0755 "$n"; make_sandbox "$n" "touch '$S/conf-sourced'"
+  run_bg_plain "$S/out" --dir "$n" && fail "app folder inside Downloads accepted"
+  assert_grep 'is inside your Downloads folder' "$S/out"
+  [[ ! -e $S/conf-sourced ]] || fail "sandbox.conf inside Downloads was sourced"
+  run_bg_plain "$S/out" --dir "$dl" && fail "Downloads itself accepted as an app folder"
+  assert_grep 'is inside your Downloads folder' "$S/out"
+  rm -rf "$n"
+  # uninstall, deleting home/: your Downloads is untouched
+  answers "$S/ans" y delete y
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --uninstall || { cat "$S/out"; fail "uninstall"; }
+  [[ ! -e $d/home ]] || fail "home/ not deleted"
+  [[ $(cat "$dl/from-host.txt") == "host file" && -f $dl/from-app.txt ]] || fail "uninstall touched your Downloads"
+  rm -rf "$dl" "$HOME/dl2" "$HOME/elsewhere.txt"
+}
+
 # =============================== runner ===============================================
 ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two_apps_new_folder
      refusals mistyped_option app_view shell identify_and_extractor install_desktop_exec self_update
      uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
-     network_typo)
+     network_typo downloads)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()

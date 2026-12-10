@@ -54,6 +54,9 @@ in brackets:
 4. **GPU acceleration**.
 5. **Extra arguments** passed to the app on every launch.
 6. **Network**: isolated (recommended) or shared (see below).
+7. **Downloads folder**: share your own Downloads folder with the app, read
+   and write, so its file dialogs can open files from it and save into it (see
+   below). Off by default.
 
 The answers go into `sandbox.conf` in the folder. In a KDE session, the script
 also tells you if your KWin is older than 6.8: those versions let sandboxed apps
@@ -128,6 +131,26 @@ through the script.
 
 Change it with `--configure`. A `NETWORK=` value in `sandbox.conf` other than
 `isolated` or `shared` (a typo) is reported and treated as isolated.
+
+## Downloads folder
+
+With question 7 answered yes (`DOWNLOADS=1`), your Downloads folder appears in
+the sandbox as `/host/Downloads`: outside the app's own home folder, so the two
+can't be mixed up. File dialogs list it as "Downloads", and apps save downloads
+there by default. It is the folder named by `XDG_DOWNLOAD_DIR` in your
+`~/.config/user-dirs.dirs`, or `~/Downloads`. Nothing else of your files
+becomes visible.
+
+The app can read every file in it and add, change or delete files there. So
+anything you keep in Downloads is readable by the app, and a file you
+download later (an installer, a script) could have been changed by it before
+you open it.
+
+App folders can never be inside your Downloads folder, whatever this setting:
+an app given Downloads could otherwise rewrite another app's `sandbox.conf`. The
+script refuses such a folder. If the Downloads folder can't be shared safely
+(it is your home folder itself, or inside the app folder), or doesn't exist,
+the app starts without it, with a notice.
 
 ## Updates
 

@@ -43,12 +43,16 @@
 #   STOP_GRACE=10            seconds the app gets to quit when stopped, before it's killed
 #   CATEGORIES="Development;"  menu categories
 #
+# Setup question 7 (DOWNLOADS=1) shares your Downloads folder with the app, read
+# AND write, at /host/Downloads inside (outside the app's own home, so the two
+# can't be mixed up). App folders may never be inside Downloads.
+#
 # One app per folder: a new AppImage dropped into the folder is moved into app/
 # only if it's the same app (an update). Other apps' AppImages are left alone.
 #
 # The app sees: read-only /usr, a chosen part of /etc and /sys, app/ and home/,
-# a private /tmp and /run, GPU devices and a Wayland socket - nothing else of
-# your filesystem. It can't read the kernel keyring. SECURITY.md has the details.
+# a private /tmp and /run, GPU devices and a Wayland socket (and your Downloads
+# folder, if you chose to share it) - nothing else of your filesystem. It can't read the kernel keyring. SECURITY.md has the details.
 # Display: the app gets its own Wayland socket that the desktop treats as
 # "sandboxed" (wp_security_context_v1, the mechanism Flatpak uses), not the
 # desktop's own socket. Copy and paste work the normal way (while its window
@@ -79,6 +83,7 @@ SSH_AGENT=0             # 1 = forward your ssh-agent socket (app can USE loaded 
 AUDIO=0                 # 1 = PipeWire/PulseAudio sockets (playback AND microphone; with
                         #     PipeWire also camera and screen-sharing streams)
 GPU=1                   # 1 = GPU acceleration (/dev/dri, NVIDIA devices)
+DOWNLOADS=0             # 1 = share your Downloads folder, read AND write (at /host/Downloads inside)
 NETWORK=isolated        # isolated = own network, internet only (needs pasta) | shared = this computer's
 WAYLAND_UNRESTRICTED=0  # 1 = give the app the desktop's own Wayland socket (it may then use
                         #     privileged features, e.g. read the clipboard at any time)
@@ -104,7 +109,7 @@ fi
 readonly HELPER_LIMIT
 DEFAULT_STOP_GRACE=$STOP_GRACE
 # The keys write_conf manages; every other line of sandbox.conf is kept as written.
-MANAGED_KEYS=(APP_ID NAME SSH_AGENT AUDIO GPU NETWORK EXTRA_ARGS BWRAP_ALLOW_BACKPORT)
+MANAGED_KEYS=(APP_ID NAME SSH_AGENT AUDIO GPU NETWORK DOWNLOADS EXTRA_ARGS BWRAP_ALLOW_BACKPORT)
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ME="$(basename "$SELF")"
@@ -312,8 +317,33 @@ only_you_can_write() {   # only_you_can_write PATH
   [[ -z $(getent group "$gid" | cut -d: -f4) ]] || return 1          # no extra members
   (( $(getent passwd | awk -F: -v g="$gid" '$4 == g' | wc -l) <= 1 ))  # nobody else's primary group
 }
-[[ $DIR != / && $DIR != "$(cd ~ && pwd -P)" ]] ||
+# Your Downloads folder as a real path (nothing if it doesn't exist): XDG_DOWNLOAD_DIR
+# from your own user-dirs.dirs, else ~/Downloads. Never read from the app folder.
+host_downloads_dir() {
+  local f="${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" v=""
+  if [[ -f $f && -r $f ]]; then
+    v=$(sed -n 's/^[[:space:]]*XDG_DOWNLOAD_DIR=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' -- "$f" | tail -n1)
+  fi
+  # shellcheck disable=SC2016  # the file holds a literal $HOME
+  case $v in
+    '$HOME')   v=$HOME ;;
+    '$HOME/'*) v=$HOME/${v#\$HOME/} ;;
+    /*)        ;;
+    *)         v=$HOME/Downloads ;;
+  esac
+  (cd -- "$v" 2>/dev/null && pwd -P) || true
+}
+HOME_REAL="$(cd ~ && pwd -P)"
+[[ $DIR != / && $DIR != "$HOME_REAL" ]] ||
   die "refusing to use $DIR as an app folder; cd into a folder made for one app (e.g. ~/Apps/myapp)"
+# A sandboxed app may be given your Downloads folder (DOWNLOADS=1), so no app
+# folder may live in it: that app could rewrite the folder's sandbox.conf, which
+# is bash run here. Checked for every folder, whatever its own setting.
+DL_HOST="$(host_downloads_dir)"
+if [[ -n $DL_HOST && $DL_HOST != / && $DL_HOST != "$HOME_REAL" ]] &&
+   [[ $DIR == "$DL_HOST" || $DIR == "$DL_HOST"/* ]]; then
+  die "refusing to use $DIR: it is inside your Downloads folder ($DL_HOST), which sandboxed apps may be allowed to change. Move the app folder out of it (e.g. to ~/Apps/myapp)."
+fi
 p=$(dirname "$DIR")
 while [[ $p != / ]]; do
   [[ ! -f $p/sandbox.conf ]] || die "$DIR is inside the sandbox folder $p; use a separate folder"
@@ -338,6 +368,7 @@ if [[ ! $STOP_GRACE =~ ^[0-9]{1,3}$ ]]; then
 fi
 
 APP_IN=/opt/app                         # where app/ appears inside the sandbox
+HOST_DOWNLOADS_IN=/host/Downloads       # where your Downloads folder appears (DOWNLOADS=1)
 RUNDIR="/run/user/$(id -u)"             # sandbox XDG_RUNTIME_DIR (private tmpfs)
 HOST_RUNDIR="${XDG_RUNTIME_DIR:-$RUNDIR}"
 USER_NAME="$(id -un)"
@@ -547,6 +578,14 @@ EOF
   [[ $NETWORK == isolated ]] || iso=0
   ask_yn iso "   Isolate the network? (n = shared)"
   if [[ $iso == 1 ]]; then NETWORK=isolated; else NETWORK=shared; fi
+  echo
+  echo "7. Downloads folder: share YOUR Downloads folder (${DL_HOST:-~/Downloads}) with the"
+  echo "   app, so its file dialogs can open files from it and save files into it."
+  echo "   The app can then read EVERY file in it, and add, change or delete files"
+  echo "   there (it could, for example, alter an installer you download later)."
+  echo "   Inside, it is /host/Downloads (\"Downloads\" in file dialogs), apart from"
+  echo "   the app's own home folder. Nothing else of your files becomes visible."
+  ask_yn DOWNLOADS "   Share your Downloads folder?"
   write_conf
   LABEL="$NAME"
   echo
@@ -702,7 +741,7 @@ if [[ $MODE == remove ]]; then
     rm -rf -- "$SBX_HOME" || failed+=("home/")
   fi
   rm -f -- "$LOG" "$LOG.old" "$DIR/.sandbox-resolv.conf" "$DIR/.sandbox-openssh.config" \
-           "$DIR/.sandbox-machine-id" "$PID_PATH" || failed+=("log/helper files")
+           "$DIR/.sandbox-machine-id" "$DIR/.sandbox-user-dirs.dirs" "$PID_PATH" || failed+=("log/helper files")
   rm -rf -- "$DIR/.sandbox-ssh_config.d" || failed+=(".sandbox-ssh_config.d")
 
   echo
@@ -1035,6 +1074,31 @@ add_display() {
          --setenv QT_QPA_PLATFORM wayland
          --setenv GDK_BACKEND wayland
          --setenv SDL_VIDEODRIVER wayland)
+}
+
+# Shares your Downloads folder, read and write, at /host/Downloads inside
+# (DOWNLOADS=1): outside the sandbox's home, so it is plainly not the app's own.
+# Only the app and --shell get it, never the short helper sandboxes. If it can't
+# be shared safely, the app starts without it (with a notice).
+add_downloads() {
+  [[ $DOWNLOADS == 1 ]] || return 0
+  local why="" dirs
+  if [[ -z $DL_HOST ]]; then why="no Downloads folder found"
+  elif [[ $DL_HOST == / || $DL_HOST == "$HOME_REAL" || $HOME_REAL == "$DL_HOST"/* ]]; then
+    why="$DL_HOST is (or contains) your home folder"
+  elif [[ $DL_HOST == "$DIR"/* ]]; then why="$DL_HOST is inside this app folder"
+  fi
+  if [[ -n $why ]]; then
+    notify "not sharing your Downloads folder with $LABEL: $why"
+    return 0
+  fi
+  # A read-only user-dirs.dirs naming it, so file dialogs list it as Downloads
+  # and apps save downloads there by default.
+  dirs="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/appimage-sandbox-user-dirs.dirs}"
+  dirs=${dirs:-$DIR/.sandbox-user-dirs.dirs}
+  printf 'XDG_DOWNLOAD_DIR="%s"\n' "$HOST_DOWNLOADS_IN" >"$dirs"
+  args+=(--bind "$DL_HOST" "$HOST_DOWNLOADS_IN"
+         --ro-bind "$dirs" "$HOME/.config/user-dirs.dirs")
 }
 
 # --- the main sandbox --------------------------------------------------------------------
@@ -1770,6 +1834,7 @@ fi
 # --- --shell ------------------------------------------------------------------------------
 if [[ $MODE == shell ]]; then
   add_display
+  add_downloads
   # Commands you type here are the system's: home/.local/bin (app-writable)
   # comes last. (The app's own PATH, set in build_args, is unchanged.)
   args+=(--setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin")
@@ -1990,6 +2055,7 @@ fi
 SAN_PID=$!           # on_exit lets the filter flush
 
 add_display
+add_downloads
 APPIMAGE_IN="$APP_IN/$(basename "$APPIMAGE_FILE")"
 args+=(
   --setenv TMPDIR "$HOME/.cache/tmp"      # the app's own; emptied on every launch

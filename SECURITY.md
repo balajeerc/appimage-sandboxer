@@ -49,6 +49,7 @@ compositor.
 | `/tmp`, `/var`, `/run` | empty, private, in memory (`/var/run` is the usual link to `/run`). The runtime folder (`XDG_RUNTIME_DIR`) is mode 0700. |
 | `$HOME` | the app folder's `home/`, writable |
 | `/opt/app` | the app folder's `app/`, writable (self-updates replace the AppImage there) |
+| `/host/Downloads` | only with `DOWNLOADS=1`: your Downloads folder, writable (section 7) |
 
 Nothing else of your home folder or file system is visible.
 
@@ -171,6 +172,24 @@ Nothing else of your home folder or file system is visible.
   another app shares your screen).
 - **GPU**: the GPU device nodes, and with them the graphics driver's kernel
   attack surface.
+- **Downloads folder** (`DOWNLOADS=1`): your Downloads folder (`XDG_DOWNLOAD_DIR`
+  from your own `user-dirs.dirs`, else `~/Downloads`) at `/host/Downloads`, read and
+  write, plus a read-only `~/.config/user-dirs.dirs` naming it so file dialogs
+  list it. The app can read everything in it, and add, change or delete files
+  there, including files you download later and then open or run outside the
+  sandbox (an installer, a script, an executable bit). It can also leave
+  symlinks there pointing anywhere on your computer: harmless inside the
+  sandbox, but opening or uploading such a link outside follows it.
+  Safeguards:
+  - only the app and `--shell` get it, never the short helper sandboxes;
+  - no app folder may be inside the Downloads folder (refused before its
+    `sandbox.conf` is read, whatever its own setting), because an app given
+    Downloads could otherwise rewrite another folder's `sandbox.conf`;
+  - it is not shared if it resolves to `/`, your home folder or a folder
+    containing it, or a folder inside the app folder; the app then starts
+    without it;
+  - the host never reads from it; `--uninstall` deletes `home/` with no sandbox
+    running, so it only sees the empty mount point.
 
 ## 8. How the host handles data the app controls
 
@@ -193,7 +212,8 @@ them as hostile:
   the folder and the file can't be written by other users. Group write access
   is allowed only for your own private group. Values are written with
   `printf %q`, and hand-written lines are kept as they are. The folder may not be
-  `$HOME`, `/`, or inside another sandbox folder.
+  `$HOME`, `/`, inside another sandbox folder, or inside your Downloads folder
+  (which an app may be allowed to write, section 7).
 - Accepted AppImages are moved with an explicit destination name: a name the
   app planted in `app/` (even a symlink) is replaced, never followed. The newest
   of the dropped files (by date; same date: by version-aware name order) is
@@ -249,6 +269,8 @@ them as hostile:
   references). Accepting PNG icons only would be safer.
 - The folder ownership check ignores ACLs and doesn't look at parent folders.
 - With ssh-agent forwarding, the app can add and remove agent keys.
+- With `DOWNLOADS=1`, the app can read and change your Downloads folder
+  (section 7).
 - `/usr` (including `/usr/local`) is fully visible. `/sys/class/net` shows the
   host's network interfaces: their names and hardware (MAC) addresses. `/proc/keys` shows the names of keys in your
   session and user keyrings (not their contents).
