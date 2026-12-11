@@ -35,7 +35,7 @@
 #   app/            the AppImage(s), app-writable so self-updates work
 #   home/           the sandbox's $HOME: all app state, caches, repos
 #   icon.png/.svg   menu icon            sandbox.log   output of menu launches
-# Only the menu entry lives elsewhere (~/.local/share/applications/sandboxed-*).
+# Only the menu entry lives elsewhere (~/.local/share/applications/appimage-sandbox.*).
 #
 # Settings you can add to sandbox.conf by hand (--configure keeps them):
 #   WAYLAND_UNRESTRICTED=1   give the app the desktop's own Wayland socket (see below)
@@ -267,7 +267,15 @@ trap 'on_signal 1' HUP
 trap 'GOT_SIGNAL=1; log_event "the app did not quit within ${STOP_GRACE}s: killing the sandbox"; kill_child "$BWRAP_PID" KILL' USR1
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+sandbox_app_id() {   # sandbox_app_id DIR -> the Wayland app id of the folder's windows (add_display)
+  printf 'appimage-sandbox.%s' "$(printf '%s' "$1" | sha256sum | cut -c1-16)"
+}
 desktop_file_for() {   # desktop_file_for DIR -> path of its menu entry
+  # Named after the app id KWin gives the sandbox's windows: KWin and the
+  # taskbar find a window's icon in the menu entry of that name.
+  printf '%s' "$DATA_HOME/applications/$(sandbox_app_id "$1").desktop"
+}
+old_desktop_file_for() {   # the name menu entries had until 2026-12 (no icon on the windows)
   local slug
   slug="$(printf '%s' "${1##*/}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//; s/-$//')"
   printf '%s' "$DATA_HOME/applications/sandboxed-${slug:-app}-$(printf '%s' "$1" | sha256sum | cut -c1-8).desktop"
@@ -292,11 +300,12 @@ if ! DIR="$(cd -- "${DIR_ARG:-$PWD}" 2>/dev/null && pwd -P)"; then
   while [[ $gone == */ && $gone != / ]]; do gone=${gone%/}; done
   if [[ $MODE == uninstall && $gone == /* ]]; then
     # The folder was moved or deleted: remove only its menu entry.
-    f=$(desktop_file_for "$gone")
-    entry_names_dir "$f" "$gone" || { echo "$ME: no menu entry for $gone" >&2; exit 1; }
-    rm -f -- "$f"
+    removed=0
+    for f in "$(desktop_file_for "$gone")" "$(old_desktop_file_for "$gone")"; do
+      if entry_names_dir "$f" "$gone"; then rm -f -- "$f"; echo "Removed $f"; removed=1; fi
+    done
+    (( removed )) || { echo "$ME: no menu entry for $gone" >&2; exit 1; }
     refresh_menu
-    echo "Removed $f"
     exit 0
   fi
   if [[ $MODE == run && -n $DIR_ARG ]]; then
@@ -386,12 +395,17 @@ RUNDIR="/run/user/$(id -u)"             # sandbox XDG_RUNTIME_DIR (private tmpfs
 HOST_RUNDIR="${XDG_RUNTIME_DIR:-$RUNDIR}"
 USER_NAME="$(id -un)"
 DESKTOP_FILE="$(desktop_file_for "$DIR")"
+OLD_DESKTOP_FILE="$(old_desktop_file_for "$DIR")"
 
 if [[ $MODE == uninstall ]]; then
+  old_ours=0; entry_names_dir "$OLD_DESKTOP_FILE" "$DIR" && old_ours=1
+  (( old_ours )) && rm -f -- "$OLD_DESKTOP_FILE"
   if [[ -f $CONF ]]; then
     rm -f -- "$DESKTOP_FILE" "$DIR/icon.png" "$DIR/icon.svg"
   elif entry_names_dir "$DESKTOP_FILE" "$DIR"; then
     rm -f -- "$DESKTOP_FILE"            # not a sandbox (any more): the entry only, never icons
+  elif (( old_ours )); then
+    DESKTOP_FILE=$OLD_DESKTOP_FILE      # only the old-named entry was there
   else
     echo "$ME: $DIR is not a sandbox folder (no sandbox.conf) and has no menu entry; nothing removed" >&2
     exit 1
@@ -399,6 +413,18 @@ if [[ $MODE == uninstall ]]; then
   refresh_menu
   echo "Removed $DESKTOP_FILE"
   exit 0
+fi
+
+# A menu entry under the old name: give it the new one, so the desktop finds the
+# app's icon for its windows. Contents stay as they are.
+if entry_names_dir "$OLD_DESKTOP_FILE" "$DIR"; then
+  if [[ -e $DESKTOP_FILE || -L $DESKTOP_FILE ]]; then rm -f -- "$OLD_DESKTOP_FILE"
+  else mv -f -- "$OLD_DESKTOP_FILE" "$DESKTOP_FILE" 2>/dev/null || true
+  fi
+  if [[ ! -e $OLD_DESKTOP_FILE ]]; then
+    refresh_menu
+    echo "sandbox: renamed the menu entry to $DESKTOP_FILE (so its windows show the app's icon)" >&2
+  fi
 fi
 if [[ ($MODE == shell || $MODE == addssh || $MODE == stop) && ! -f $CONF ]]; then
   die "no sandbox in $DIR yet; run $ME there first"
@@ -737,6 +763,7 @@ if [[ $MODE == remove ]]; then
   [[ $go == 1 ]] || { echo "Nothing changed."; exit 1; }
 
   failed=()
+  if entry_names_dir "$OLD_DESKTOP_FILE" "$DIR"; then rm -f -- "$OLD_DESKTOP_FILE" || failed+=("the menu entry"); fi
   rm -f -- "$DESKTOP_FILE" "$DIR/icon.png" "$DIR/icon.svg" || failed+=("the menu entry or icon")
   refresh_menu
   kept=""
@@ -1061,8 +1088,11 @@ add_display() {
     # name the AppImage chose (APP_ID is one): KWin before 6.8 looks it up as a
     # desktop-entry name and lets the client use the privileged protocols that
     # entry asks for (X-KDE-Wayland-Interfaces: fake input, screen capture ...).
-    # A fixed prefix plus a hash of the folder path names no desktop entry.
-    id="appimage-sandbox.$(printf '%s' "$DIR" | sha256sum | cut -c1-16)"
+    # A fixed prefix plus a hash of the folder path names only the menu entry
+    # this script writes for the folder (--install-desktop), which never asks
+    # for any; KWin takes the windows' icon from it. KWin uses this id for the
+    # windows, not the one the app sets.
+    id=$(sandbox_app_id "$DIR")
     err=$("$PYTHON" -I -c "$WL_CONTEXT" "$real" "$d/wayland" "$d/close" \
             appimage-sandbox "$id" "$(basename "$d")" 2>&1 </dev/null 6>&- 8>&- 9>&-) || rc=$?
     if (( rc != 0 )); then
@@ -1968,7 +1998,7 @@ cd /; rm -rf "$w"
   # Entries of folders that were moved or deleted (nothing is removed automatically:
   # the folder may just be on a drive that isn't mounted).
   shopt -s nullglob
-  for f in "$DATA_HOME/applications"/sandboxed-*.desktop; do
+  for f in "$DATA_HOME/applications"/appimage-sandbox.*.desktop "$DATA_HOME/applications"/sandboxed-*.desktop; do
     [[ $f != "$DESKTOP_FILE" ]] || continue
     d=$(sed -n 's/^X-AppImageSandbox-Dir=//p' -- "$f" | head -n1)
     [[ -n $d ]] || d=$(sed -n 's/^Exec=.* --dir "\(.*\)"$/\1/p' -- "$f" | head -n1 | sed 's/%%/%/g')

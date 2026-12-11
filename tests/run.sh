@@ -357,16 +357,62 @@ t_identify_and_extractor() {   # S1/S4 in the identify and extractor sandboxes, 
   run_tty "$S/out" "$S/ans" -- --dir "$d" --install-desktop 3<"$SECRET" 12<"$SECRET" || { cat "$S/out"; fail "install"; }
   assert_no_esc "$S/out"
   assert_no_grep PWNED "$S/out"
-  f=$(ls "$XDG_DATA_HOME"/applications/sandboxed-extractor-*.desktop) || fail "no desktop file"
+  f=$(entry_of "$d"); [[ -f $f ]] || fail "no desktop file"
   assert_grep '^Name=Probe EPERM fds 0\.1\.2\. \(sandboxed\)' "$f" "extractor sandbox: keyring or fds"
   assert_grep "^Icon=$d/icon.png" "$f"
   assert_grep "^X-AppImageSandbox-Dir=$d\$" "$f"
 }
 
+# entry_of DIR -> where the menu entry of DIR must be: named after the Wayland
+# app id the sandbox's windows get (t_wayland_context checks that id)
+entry_of() {
+  printf '%s/applications/appimage-sandbox.%s.desktop' "$XDG_DATA_HOME" "$(printf '%s' "$1" | sha256sum | cut -c1-16)"
+}
+old_entry_of() {   # the name entries had before
+  local b=${1##*/}; b=${b,,}
+  printf '%s/applications/sandboxed-%s-%s.desktop' "$XDG_DATA_HOME" "$(printf '%s' "$b" | tr -cs 'a-z0-9' '-' | sed 's/^-//; s/-$//')" "$(printf '%s' "$1" | sha256sum | cut -c1-8)"
+}
+
+t_menu_entry_name() {   # the entry is named after the windows' app id; old names are renamed
+  local d f old other gone
+  d=$(new_folder Entry-Name); make_sandbox "$d"
+  run_bg_plain "$S/out" --dir "$d" --install-desktop || { cat "$S/out"; fail "install"; }
+  f=$(entry_of "$d"); old=$(old_entry_of "$d")
+  [[ -f $f ]] || { ls "$XDG_DATA_HOME/applications"; fail "entry not named after the app id"; }
+  assert_grep "^X-AppImageSandbox-Dir=$d\$" "$f"
+  assert_no_grep '^X-KDE' "$f" "the entry asks for privileged interfaces"
+  # an entry under the old name is renamed on the next launch, contents unchanged
+  mv "$f" "$old"; cp "$old" "$S/old-copy"
+  "$SCRIPT" --dir "$d" --shell -c true </dev/null >"$S/out" 2>&1 || { cat "$S/out"; fail "launch"; }
+  [[ -f $f && ! -e $old ]] || { ls "$XDG_DATA_HOME/applications"; fail "old entry not renamed"; }
+  cmp -s "$f" "$S/old-copy" || fail "entry contents changed by the rename"
+  assert_grep 'renamed the menu entry' "$S/out"
+  # both there: the old one goes, the new one stays
+  cp "$f" "$old"
+  "$SCRIPT" --dir "$d" --shell -c true </dev/null >/dev/null 2>&1 || fail "launch 2"
+  [[ -f $f && ! -e $old ]] || fail "old duplicate not removed"
+  # an old-named file that isn't this folder's entry is left alone
+  other=$(old_entry_of "$d"); printf '[Desktop Entry]\nName=not ours\n' >"$other"; rm -f "$f"
+  "$SCRIPT" --dir "$d" --shell -c true </dev/null >/dev/null 2>&1 || fail "launch 3"
+  assert_grep 'Name=not ours' "$other"; [[ ! -e $f ]] || fail "someone else's entry was renamed"
+  rm -f "$other"
+  # --uninstall-desktop removes an old-named entry too (folder present, and moved away)
+  run_bg_plain "$S/out" --dir "$d" --install-desktop || fail "install 2"
+  mv "$f" "$old"
+  run_bg_plain "$S/out" --dir "$d" --uninstall-desktop || { cat "$S/out"; fail "uninstall-desktop"; }
+  [[ ! -e $old && ! -e $f ]] || fail "old-named entry left"
+  run_bg_plain "$S/out" --dir "$d" --install-desktop || fail "install 3"
+  mv "$f" "$old"; gone=$S/f/entry-gone; mv "$d" "$gone"
+  run_bg_plain "$S/out" --dir "$d" --uninstall-desktop || { cat "$S/out"; fail "uninstall-desktop of a moved folder"; }
+  [[ ! -e $old ]] || fail "old-named entry of a moved folder left"
+  run_bg_plain "$S/out" --dir "$d" --uninstall-desktop && fail "reported success with nothing to remove"
+  true
+}
+
 t_install_desktop_exec() {   # menu entry, then its Exec from / without a terminal
   local d f exec_line; d=$(new_folder menu); make_sandbox "$d"
   run_bg_plain "$S/out" --dir "$d" --install-desktop || { cat "$S/out"; fail "install"; }
-  f=$(ls "$XDG_DATA_HOME"/applications/sandboxed-menu-*.desktop) || fail "no desktop file"
+  f=$(entry_of "$d"); [[ -f $f ]] || fail "no desktop file"
   exec_line=$(sed -n 's/^Exec=//p' "$f" | sed 's/%%/%/g')
   setsid -w sh -c "cd / && exec $exec_line" </dev/null >/dev/null 2>&1 || fail "Exec failed"
   assert_grep 'standin Standin version 1.0' "$d/sandbox.log"
@@ -397,7 +443,7 @@ t_uninstall() {   # keep/delete; planted symlinks; read-only tree; ESC file name
   for o in app home sandbox.conf .sandbox.lock .sandbox-use.lock icon.png; do
     [[ ! -e $d/$o ]] || fail "$o still there"
   done
-  ls "$XDG_DATA_HOME"/applications/sandboxed-un1-*.desktop 2>/dev/null && fail "menu entry left"
+  [[ ! -e $(entry_of "$d") ]] || fail "menu entry left"
   [[ $(cat "$S/victim") == victim ]] || fail "symlink target touched"
   [[ -d $S/outside && -z $(ls -A "$S/outside") ]] || fail "home/.cache symlink target touched"
   # keep home/: nothing outside created through home/.cache (MR-F-017)
@@ -433,11 +479,11 @@ t_uninstall_desktop() {   # R1, stale entries after a folder move
   run_bg_plain "$S/out" --dir "$n" --install-desktop || fail "install"
   mv "$n/sandbox.conf" "$S/ud.conf"; echo png >"$n/icon.png"
   run_bg_plain "$S/out" --dir "$n" --uninstall-desktop || { cat "$S/out"; fail "entry naming the folder not removed"; }
-  ls "$XDG_DATA_HOME"/applications/sandboxed-ud-*.desktop 2>/dev/null && fail "entry left"
+  [[ ! -e $(entry_of "$n") ]] || fail "entry left"
   [[ -f $n/icon.png ]] || fail "icon removed without sandbox.conf"
   mv "$S/ud.conf" "$n/sandbox.conf"
   run_bg_plain "$S/out" --dir "$n" --install-desktop || fail "install 2"
-  f=$(ls "$XDG_DATA_HOME"/applications/sandboxed-ud-*.desktop)
+  f=$(entry_of "$n"); [[ -f $f ]] || fail "no entry after install 2"
   moved=$S/f/ud-moved; mv "$n" "$moved"
   : >"$TEST_NOTIFY_LOG"
   setsid -w sh -c "cd / && exec $(sed -n 's/^Exec=//p' "$f")" </dev/null >/dev/null 2>&1 && fail "stale entry launched"
@@ -912,7 +958,7 @@ t_helper_time_limit() {   # N2: a hanging AppImage can't hang launches (3 s limi
   (( SECONDS - t0 < 25 )) || fail "--install-desktop took $((SECONDS - t0))s"
   assert_grep "couldn't read metadata" "$S/out"
   assert_grep '^APP_ID=file:standin$' "$d/sandbox.conf"    # identify_installed gave up: file name
-  ls "$XDG_DATA_HOME"/applications/sandboxed-hang-installed-*.desktop >/dev/null || fail "no menu entry"
+  [[ -f $(entry_of "$d") ]] || fail "no menu entry"
   # the ssh writer: a planted mkdir (home/.local/bin is first in its PATH) hangs it
   printf 'Host hanghost\n  HostName 192.0.2.20\nUserKnownHostsFile %s/known_hosts\nGlobalKnownHostsFile /dev/null\n' "$S" >"$S/ssh_config-hang"
   mkdir -p "$d/home/.local/bin"
@@ -1103,7 +1149,7 @@ ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two
      uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
-     network_typo downloads exit_logging)
+     network_typo downloads exit_logging menu_entry_name)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()

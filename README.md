@@ -94,7 +94,11 @@ Unknown options are refused. Options meant for the app go after `--`.
 your ssh-agent, so turn on agent forwarding (`--configure`) and keep the key
 loaded (`ssh-add`). Run it again to update the entry.
 
-The menu entry runs `appimage-sandbox.sh --dir <folder>`. If you move the
+The menu entry (`~/.local/share/applications/appimage-sandbox.<hash>.desktop`)
+runs `appimage-sandbox.sh --dir <folder>`. Its name matches the id the desktop
+sees on the app's windows, which is how the taskbar finds the icon. Entries
+made by older versions of the script (`sandboxed-<folder>-<hash>.desktop`)
+are renamed the next time the app starts. If you move the
 folder, run `--install-desktop` again in its new place. Starting the old entry
 shows a notification with the command that removes it.
 

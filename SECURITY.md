@@ -113,8 +113,13 @@ Nothing else of your home folder or file system is visible.
   (typing and clicking as you, as good as running commands outside the
   sandbox), screencasting, window management and others. An AppImage could
   otherwise name itself after such an entry on your computer (a screenshot tool,
-  a remote-desktop service ...). The script's id names no desktop entry, so on
-  KWin 6.6 and 6.7 the app gets none of those protocols. This was checked in
+  a remote-desktop service ...). The script's id names only the menu entry the
+  script itself writes for that folder (`--install-desktop`:
+  `~/.local/share/applications/appimage-sandbox.<hash>.desktop`), so KWin and
+  the taskbar find the app's icon for its windows. That entry never lists
+  `X-KDE-Wayland-Interfaces`, the app can't write to that folder, and its
+  name, categories and icon pass the checks in section 8. So on KWin 6.6 and
+  6.7 the app gets none of those protocols. This was checked in
   KWin's source, not on a running KWin. KWin 6.8 and newer refuse them to every
   sandboxed client, whatever its id.
 - **The clipboard depends on the KWin version.** KWin 6.8 and newer hide the
