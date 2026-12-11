@@ -70,8 +70,10 @@ nr = {"x86_64": 250, "aarch64": 219}.get(os.uname().machine, 250)
 l = ctypes.CDLL(None, use_errno=True)
 r = l.syscall(nr, 0, -3 & 0xffffffff, 0)
 print("EPERM" if r == -1 and ctypes.get_errno() == 1 else "OPEN")' 2>/dev/null || echo ERR)
-    # the shell's own fds (no command substitution while listing: its pipe would show up)
-    ls -l /proc/\$\$/fd >.standin-fds 2>/dev/null
+    # the shell's own fds (no command substitution while listing: its pipe would
+    # show up; listed from a subshell: dash keeps copies of stdout/stderr while
+    # it runs a redirected command itself)
+    (ls -l /proc/\$\$/fd) >.standin-fds 2>/dev/null
     f=\$(awk -v s="\$self" '{ for (i = 2; i < NF; i++) if (\$i == "->" && \$(i + 1) != s) print \$(i - 1) }' .standin-fds | sort -n | tr '\n' '.')
     rm -f .standin-fds
     sed -i "s/^Name=.*/Name=Probe \$k fds \$f/" squashfs-root/*.desktop

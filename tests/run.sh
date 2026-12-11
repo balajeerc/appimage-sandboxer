@@ -895,9 +895,11 @@ t_add_ssh_host() {   # with a scratch ssh config, key, known_hosts and agent onl
   SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket ssh-add -q "$k" 2>/dev/null || fail "ssh-add"
   : >"$TEST_SSH_LOG"
   # the writer runs cp from a PATH starting with home/.local/bin: a planted cp reports what it got
+  # (it lists its fds from a subshell: dash keeps copies of stdout/stderr while
+  # it runs a redirected command itself, and those would show up)
   mkdir -p "$d/home/.local/bin"
   printf '#!/bin/sh
-ls -l /proc/$$/fd >"$HOME/writer-fds"; echo "WL=${WAYLAND_DISPLAY:-none}" >>"$HOME/writer-fds"
+(ls -l /proc/$$/fd) >"$HOME/writer-fds"; echo "WL=${WAYLAND_DISPLAY:-none}" >>"$HOME/writer-fds"
 exec /usr/bin/cp "$@"
 ' \
     >"$d/home/.local/bin/cp"
@@ -972,9 +974,9 @@ t_helper_time_limit() {   # N2: a hanging AppImage can't hang launches (3 s limi
 
 t_update_future_dated() {   # N3: a dropped update beats a file in app/ dated in the future
   local d; d=$(new_folder future); make_sandbox "$d"
-  standin "$d/app/zz-old.AppImage" --version 1.5; touch -d '2031-01-01 00:00:00' "$d/app/zz-old.AppImage"
+  standin "$d/app/zz-old.AppImage" --version 1.5; touch -d '2031-01-01 00:00:00 UTC' "$d/app/zz-old.AppImage"
   # a symlink in app/ is never the one that runs, so its date doesn't count
-  : >"$S/far-future"; touch -d '2040-01-01 00:00:00' "$S/far-future"; ln -s "$S/far-future" "$d/app/zzz.AppImage"
+  : >"$S/far-future"; touch -d '2040-01-01 00:00:00 UTC' "$S/far-future"; ln -s "$S/far-future" "$d/app/zzz.AppImage"
   : >"$S/empty"
   run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 1"
   assert_grep 'standin Standin version 1.5 ' "$S/out"
@@ -1008,14 +1010,14 @@ t_update_future_dated() {   # N3: a dropped update beats a file in app/ dated in
   # MR-F-002: several dropped files dated in the future: the newest keeps its
   # date (never moved back to "now"), and a same-date tie is broken for good
   d=$(new_folder future2); make_sandbox "$d"
-  standin "$d/Standin-3.0.AppImage" --version 3.0; touch -d '2030-01-01 00:00:00' "$d/Standin-3.0.AppImage"
-  standin "$d/Standin-2.0.AppImage" --version 2.0; touch -d '2029-01-01 00:00:00' "$d/Standin-2.0.AppImage"
+  standin "$d/Standin-3.0.AppImage" --version 3.0; touch -d '2030-01-01 00:00:00 UTC' "$d/Standin-3.0.AppImage"
+  standin "$d/Standin-2.0.AppImage" --version 2.0; touch -d '2029-01-01 00:00:00 UTC' "$d/Standin-2.0.AppImage"
   run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 5"
   assert_grep 'standin Standin version 3.0 ' "$S/out"
-  [[ $(stat -c %Y "$d/app/Standin-3.0.AppImage") == $(date -d '2030-01-01 00:00:00' +%s) ]] ||
+  [[ $(stat -c %Y "$d/app/Standin-3.0.AppImage") == $(date -d '2030-01-01 00:00:00 UTC' +%s) ]] ||
     fail "the newest dropped file's own date was changed"
-  standin "$d/Standin-4.5.AppImage" --version 4.5; touch -d '2031-06-01 00:00:00' "$d/Standin-4.5.AppImage"
-  standin "$d/Standin-5.0.AppImage" --version 5.0; touch -d '2031-06-01 00:00:00' "$d/Standin-5.0.AppImage"
+  standin "$d/Standin-4.5.AppImage" --version 4.5; touch -d '2031-06-01 00:00:00 UTC' "$d/Standin-4.5.AppImage"
+  standin "$d/Standin-5.0.AppImage" --version 5.0; touch -d '2031-06-01 00:00:00 UTC' "$d/Standin-5.0.AppImage"
   run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "launch 6"
   assert_grep 'standin Standin version 5.0 ' "$S/out"
 }

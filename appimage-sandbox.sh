@@ -2090,10 +2090,23 @@ exit "$rc"
 # and tab pass; UTF-8 text is left alone (this assumes a UTF-8 terminal).
 # Launched from the menu (no terminal), output goes to sandbox.log.
 # The filter ignores stop signals and ends when the app's output ends, so the
-# last messages of a shutdown aren't lost.
+# last messages of a shutdown aren't lost (Ctrl-C in a terminal reaches it too:
+# if it died, the script's next message would kill the script with SIGPIPE
+# before the app was asked to quit). Python sets that up just before sed
+# starts: bash 5.3 doesn't pass a "trap ''" for INT and QUIT on to a command
+# run from a process substitution.
+IGNORE_STOP_SIGNALS='
+import os, signal, sys
+for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, signal.SIG_IGN)
+for s in (signal.SIGPIPE, signal.SIGXFSZ):   # ignored by Python itself
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])
+'
 sanitize() {
-  LC_ALL=C sed -u -e 's/\r$//' -e 's/\x1b/^[/g' -e 's/\xc2[\x80-\x9f]/?/g' \
-                  -e 's/[\x01-\x08\x0b-\x1f\x7f]/?/g' -e 's/\x00/?/g'
+  LC_ALL=C "$PYTHON" -I -S -c "$IGNORE_STOP_SIGNALS" \
+    sed -u -e 's/\r$//' -e 's/\x1b/^[/g' -e 's/\xc2[\x80-\x9f]/?/g' \
+           -e 's/[\x01-\x08\x0b-\x1f\x7f]/?/g' -e 's/\x00/?/g'
 }
 if [[ $ON_TTY == 1 ]]; then
   exec > >(trap '' INT TERM HUP QUIT; exec 8>&- 9>&-; sanitize >&2) 2>&1
