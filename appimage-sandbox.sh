@@ -11,6 +11,7 @@
 #   appimage-sandbox.sh [-- app args]   launch the app of the current folder
 #   appimage-sandbox.sh --dir DIR ...   use DIR instead of the current folder
 #   appimage-sandbox.sh --configure     change the settings: the setup questions again
+#                                       (--modify is the same)
 #   appimage-sandbox.sh --shell [args]  bash shell in a separate sandbox with the same
 #                                       folders and settings (it doesn't see the app's
 #                                       processes or its localhost)
@@ -138,7 +139,7 @@ while (( $# )); do
     --dir)               [[ $# -ge 2 ]] || { echo "$ME: --dir needs a folder" >&2; exit 2; }
                          DIR_ARG=$2; shift 2 ;;
     --dir=*)             DIR_ARG=${1#--dir=}; shift ;;
-    --configure)         MODE=configure; shift ;;
+    --configure|--modify) MODE=configure; shift ;;
     --shell)             MODE=shell; shift; break ;;
     --stop)              MODE=stop; shift ;;
     --install-desktop)   MODE=install; shift ;;
@@ -2153,7 +2154,7 @@ else
     notify "left $r where it is: this folder belongs to '$APP_ID'. Give other apps their own folder."
   done
   if [[ $MODE == configure ]]; then
-    [[ $INTERACTIVE == 1 ]] || die "--configure needs a terminal"
+    [[ $INTERACTIVE == 1 ]] || die "--configure (--modify) needs a terminal"
     echo "Sandbox settings for $DIR (app: $APP_ID)"
     echo "Press Enter to keep an answer as it is."
     run_setup "$SUGGESTED_NAME"

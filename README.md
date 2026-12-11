@@ -77,7 +77,8 @@ appimage-sandbox.sh                   start the app of the current folder
 appimage-sandbox.sh -- ARGS           start it with extra arguments (they go after --)
 appimage-sandbox.sh --dir DIR ...     use DIR instead of the current folder (any command)
 appimage-sandbox.sh --configure       change the settings: asks the first-run questions again
-                                      (Enter keeps an answer); applies from the next start
+                                      (Enter keeps an answer); applies from the next start.
+                                      --modify is the same
 appimage-sandbox.sh --shell [ARGS]    a bash shell in a separate sandbox with the same
                                       folders and settings (it can't see the app's
                                       processes or its localhost); ARGS go to bash,

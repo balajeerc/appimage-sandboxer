@@ -1230,7 +1230,7 @@ t_network_setup() {   # question 6: the four choices; 3 asks which networks; old
   assert_grep '^NETWORK=selected$' "$d/sandbox.conf"
   assert_grep '^NETWORK_ALLOW=\( eth9 wg0 \)$' "$d/sandbox.conf"
   answers "$S/ans" "" "" "" "" "" 1 "" n
-  run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure 2"; }
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --modify || { cat "$S/out"; fail "--modify"; }
   assert_grep 'Network \[3\]' "$S/out"
   assert_grep '^NETWORK=none$' "$d/sandbox.conf"
   assert_no_grep 'is running: the new settings apply' "$S/out" "said running while it isn't"
