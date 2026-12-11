@@ -75,6 +75,9 @@ scenario each:
   `ext_data_control_manager_v1` and `wp_security_context_manager_v1` from clients
   that connect through a security context, as KWin does.
 - `wl-globals.py`: lists the Wayland globals a client sees.
+- `fake-tray.py`: a stand-in system tray (`org.kde.StatusNotifierWatcher`) on
+  a private session bus: prints what a registered tray icon shows (title,
+  tooltip, image, menu) and can click its Stop entry.
 - `bpf-check.py`: runs the script's seccomp filter through a small classic-BPF
   interpreter, for every supported architecture.
 - `fetch-tools.sh`: see above.
@@ -87,6 +90,8 @@ A scenario may only be skipped for these environment limits, and prints why:
   (it isn't a Red Hat style system).
 - `isolated_real_pasta`: no pasta binary is available.
 - `network_internet`: no pasta binary, or no nft, is available.
+- `tray_icon`: no `dbus-daemon`, or no python3-gi. (It runs its own session bus
+  and a stand-in tray, `tests/fake-tray.py`, which clicks Stop.)
 - `signal_during_startup`: a bubblewrap in `/usr/local/bin` is used, which the
   test can't wrap to slow down sandbox start-up.
 

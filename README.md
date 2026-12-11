@@ -24,6 +24,8 @@ only inside the sandbox.
   networks": **nft** (package `nftables`) and `ip` (package `iproute2`).
 - **python3** from your distribution (under `/usr`), and util-linux (`flock`,
   `script`).
+- Optional: python3's GLib bindings (package `python3-gi`, usually installed
+  with the desktop) for the system tray icon described under troubleshooting.
 - An x86_64 or aarch64 computer.
 
 ## Install
@@ -74,7 +76,8 @@ to add the app to your app menu, and starts it.
 appimage-sandbox.sh                   start the app of the current folder
 appimage-sandbox.sh -- ARGS           start it with extra arguments (they go after --)
 appimage-sandbox.sh --dir DIR ...     use DIR instead of the current folder (any command)
-appimage-sandbox.sh --configure       answer the setup questions again
+appimage-sandbox.sh --configure       change the settings: asks the first-run questions again
+                                      (Enter keeps an answer); applies from the next start
 appimage-sandbox.sh --shell [ARGS]    a bash shell in a separate sandbox with the same
                                       folders and settings (it can't see the app's
                                       processes or its localhost); ARGS go to bash,
@@ -251,10 +254,14 @@ CATEGORIES="Development;"  app menu categories
 - **"... is already running"**: something the app started is probably still
   running in its sandbox, even if there is no window. Stop it with
   `appimage-sandbox.sh --dir <folder> --stop`.
-- **"... is still running" notification**: the app closed, but processes it
-  started are still running in its sandbox (the notification names them). That
-  is normal for a self-update (the new version is starting) or a background
-  helper. "Stop it" in the notification, or `--stop`, ends them.
+- **"... is still running" notification, or an icon in the system tray**: the
+  app closed, but processes it started are still running in its sandbox (the
+  notification and the icon's menu name them). That is normal for a self-update
+  (the new version is starting) or a background helper. "Stop it" in the
+  notification, "Stop ..." in the tray icon's menu, or `--stop`, ends them. The
+  icon stays as long as they run; it shows the app's menu icon if it has one.
+  It needs a tray that supports StatusNotifierItem (KDE Plasma does; GNOME with
+  the AppIndicator extension, which Ubuntu includes) and `python3-gi`.
 - **"could not set up the sandbox network filter"** (public internet only, or
   specific networks): nft
   couldn't load its rules into the sandbox's network. Check that `nft` is

@@ -346,10 +346,20 @@ them as hostile:
 - After the app exits, the sandbox stays while any of its processes remain. That
   lets self-updaters relaunch the new version. `--stop` ends a sandbox that has
   no window left. Started from the menu, you get a notification when that
-  happens, naming the processes, with a "Stop it" button (in a terminal, the
+  happens, naming the processes, with a "Stop it" button, and an icon in the
+  system tray with a "Stop" entry, for as long as they run (in a terminal, the
   same message is printed). This tells you the sandbox outlived the app; it
   can't tell you whether what's left is legitimate. An app can also keep its
   main process running with no window, which no notification catches.
+  - The tray icon is a small Python program on your desktop's session bus,
+    outside the sandbox (it needs python3's GLib bindings; without them, or
+    without a tray, there is only the notification). What it gets from the
+    sandbox: the names of the processes, reduced to letters, digits and a few
+    punctuation characters, at most 150 of them (as in the notification). Its
+    image is the folder's `icon.png` (already checked to be a PNG at most 5 MB
+    when the menu entry was made; the app can't write it), decoded by plain
+    Python code, not an image library: only 8-bit images up to 512x512, others
+    get a generic icon. It ends by itself when the sandbox is gone.
 - `--shell` starts a *separate* sandbox with the same folders and settings. It
   runs `bash --noprofile --norc`, because the dotfiles in `home/` are
   app-controlled. Its `PATH` has `home/.local/bin` (app-writable) last, so the

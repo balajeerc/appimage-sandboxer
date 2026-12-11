@@ -1185,6 +1185,41 @@ for a in sys.argv[1:]:
   note "NETWORK=internet filter checked with real pasta"
 }
 
+t_tray_icon() {   # leftover processes: an icon in the system tray, whose Stop stops the sandbox
+  local d pid bus dpid
+  command -v dbus-daemon >/dev/null || skip "no dbus-daemon"
+  /usr/bin/python3 -I -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio' 2>/dev/null ||
+    skip "no python3-gi"
+  bus=$S/tray-bus
+  dbus-daemon --session --nofork --address="unix:path=$bus" </dev/null >/dev/null 2>&1 & dpid=$!; BG+=("$dpid")
+  wait_for 10 test -S "$bus" || fail "private dbus-daemon didn't start"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+  /usr/bin/python3 -I -W ignore "$HERE/fake-tray.py" --click-stop >"$S/tray.out" 2>&1 & BG+=("$!")
+  wait_for 10 grep -q READY "$S/tray.out" || { cat "$S/tray.out"; fail "fake tray didn't start"; }
+  d=$(new_folder tray_app); make_sandbox "$d" 'NAME=Tray_App'
+  # a 2x2 RGBA icon.png; the first pixel is (10, 20, 30, alpha 40)
+  /usr/bin/python3 -I -c 'import struct, sys, zlib
+def chunk(t, b): return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b))
+raw = b"\0" + bytes((10, 20, 30, 40, 1, 2, 3, 255)) + b"\0" + bytes(8)
+sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))' >"$d/icon.png"
+  cmd_file "$d" 'sleep 1000 </dev/null >/dev/null 2>&1 &'
+  "$SCRIPT" --dir "$d" </dev/null >/dev/null 2>&1 & pid=$!; BG+=("$pid")
+  wait_for 25 sh -c "! kill -0 $pid 2>/dev/null" || { cat "$S/tray.out"; fail "the tray icon's Stop didn't stop the sandbox"; }
+  unset DBUS_SESSION_BUS_ADDRESS
+  assert_grep '^TITLE Tray_App \(sandboxed\)$' "$S/tray.out"
+  assert_grep '^TOOLTIP .*still running in its sandbox: sleep' "$S/tray.out"
+  assert_grep '^MENU [0-9]+ Still running: sleep \(disabled\)$' "$S/tray.out"
+  assert_grep '^MENU [0-9]+ Stop Tray__App $' "$S/tray.out" "Stop entry missing (or _ not escaped)"
+  assert_grep '^PIXMAP 2x2:16$' "$S/tray.out" "icon.png not shown"
+  assert_grep '^PIXEL0 40 10 20 30$' "$S/tray.out" "icon.png decoded wrongly"
+  assert_grep '^CLICKED$' "$S/tray.out"
+  assert_grep 'received SIGTERM' "$d/sandbox.log"
+  # the tray helper is gone with the sandbox
+  wait_for 10 sh -c '! pgrep -f "[T]ray_App.*sleep" >/dev/null' || fail "tray helper still running after the sandbox ended"
+  kill "$dpid" 2>/dev/null
+}
+
 t_network_setup() {   # question 6: the four choices; 3 asks which networks; old names still read
   local d; d=$(new_folder netsetup); make_sandbox "$d"        # NETWORK=shared (old name)
   answers "$S/ans" "" "" "" "" "" 3 "1 eth9 bad*" "eth9 wg0" "" n   # ... network=3, a bad list, then names, downloads, menu=n
@@ -1198,6 +1233,17 @@ t_network_setup() {   # question 6: the four choices; 3 asks which networks; old
   run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure 2"; }
   assert_grep 'Network \[3\]' "$S/out"
   assert_grep '^NETWORK=none$' "$d/sandbox.conf"
+  assert_no_grep 'is running: the new settings apply' "$S/out" "said running while it isn't"
+  # while the app runs: saved, with a note that it applies from the next start
+  local pid; cmd_file "$d" ': >"$HOME/started"; sleep 1000'
+  "$SCRIPT" --dir "$d" </dev/null >/dev/null 2>&1 & pid=$!; BG+=("$pid")
+  wait_for 20 test -e "$d/home/started" || fail "app didn't start"
+  answers "$S/ans" "" "" "" "" "" 2 "" n
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure while running"; }
+  assert_grep '^NETWORK=internet$' "$d/sandbox.conf"
+  assert_grep 'is running: the new settings apply from its next start' "$S/out"
+  "$SCRIPT" --dir "$d" --stop </dev/null >/dev/null 2>&1 || fail "--stop"
+  wait "$pid" || true
 }
 
 t_resolv_per_sandbox() {   # a launch with another DNS_FORWARD_ADDR doesn't change a running sandbox's
@@ -1324,7 +1370,7 @@ ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
      network_typo downloads exit_logging menu_entry_name svg_icon network_none network_internet
-     resolv_per_sandbox network_setup)
+     resolv_per_sandbox network_setup tray_icon)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()
