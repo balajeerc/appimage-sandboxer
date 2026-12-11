@@ -104,3 +104,8 @@ fake_pasta() {   # fake_pasta DIR BODY: a fake "pasta" in DIR
   printf '#!/bin/sh\n%s\n' "$2" >"$1/pasta"
   chmod 0755 -- "$1/pasta"
 }
+
+mksock() {   # mksock PATH: a Unix socket file (nothing listens on it)
+  mkdir -p -- "$(dirname -- "$1")"; rm -f -- "$1"
+  /usr/bin/python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"
+}

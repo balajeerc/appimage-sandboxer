@@ -4,8 +4,8 @@ Run an AppImage inside a [bubblewrap](https://github.com/containers/bubblewrap)
 sandbox, with one folder per app. The app sees only its own folder: its
 AppImage(s) in `app/` and its home folder in `home/`. Nothing else of your files
 is visible to it. Its self-updates keep working, it gets a Wayland window, and
-by default it gets internet access but can't reach services on your own
-computer's localhost.
+by default it can reach the internet but not your own computer, your local
+network or the private networks behind your VPNs.
 
 It is a single bash script. The app is never started on your computer directly,
 only inside the sandbox.
@@ -20,6 +20,8 @@ only inside the sandbox.
   distribution's. On Ubuntu, bubblewrap needs an AppArmor profile that allows
   user namespaces.
 - **pasta** (package `passt`), even if you choose the shared network.
+- For the default network setting (internet only): **nft** (package
+  `nftables`) and `ip` (package `iproute2`).
 - **python3** from your distribution (under `/usr`), and util-linux (`flock`,
   `script`).
 - An x86_64 or aarch64 computer.
@@ -49,11 +51,13 @@ in brackets:
 1. **Name** shown in the app menu and in notifications.
 2. **ssh-agent**: forward your agent, so the app can log in to servers with
    the keys loaded in it (it can use them, not copy them).
-3. **Audio**: playback *and* microphone (with PipeWire, the app can also see
-   camera and screen-sharing streams).
+3. **Audio**: playback *and* microphone, through the PulseAudio socket (PipeWire
+   provides one too). The app can also record what other apps play. Cameras and
+   screen-sharing streams need `PIPEWIRE=1` (see below).
 4. **GPU acceleration**.
 5. **Extra arguments** passed to the app on every launch.
-6. **Network**: isolated (recommended) or shared (see below).
+6. **Network**: internet only (recommended), internet + local networks + VPNs,
+   shared, or none (see below).
 7. **Downloads folder**: share your own Downloads folder with the app, read
    and write, so its file dialogs can open files from it and save into it (see
    below). Off by default.
@@ -75,7 +79,9 @@ appimage-sandbox.sh --shell [ARGS]    a bash shell in a separate sandbox with th
                                       processes or its localhost); ARGS go to bash,
                                       e.g. --shell -c 'ls ~'. Commands you type there
                                       are the system's: the app's home/.local/bin
-                                      comes last in PATH
+                                      comes last in PATH, and python, git, less and
+                                      vim ignore the settings files the app can
+                                      plant in home/
 appimage-sandbox.sh --stop            stop the running app, and anything it left running
                                       in its sandbox (--shell sessions are left open)
 appimage-sandbox.sh --install-desktop    add it to the app menu
@@ -108,7 +114,7 @@ shows a notification with the command that removes it.
 sandbox.conf    your answers, and which app this folder belongs to (APP_ID)
 app/            the AppImage(s); the app can write here, so self-updates work
 home/           the app's $HOME: its settings, caches, logins, anything it saves
-icon.png/.svg   the menu icon
+icon.png        the menu icon (an SVG icon is turned into a PNG inside the sandbox)
 sandbox.log     the app's output when started from the menu (moved to sandbox.log.old
                 at launch once over 2 MB; one old copy is kept)
 ```
@@ -123,19 +129,45 @@ through the script.
 
 ## Network
 
-- **Isolated** (default): the app has its own network, connected to the
-  internet through pasta. It can reach websites, APIs, its update server, other
-  machines over ssh, and devices on your local network. It can't reach programs
-  on your computer that listen only on `localhost` (databases, development
-  servers, local admin APIs ...), and nothing can connect in to it. If the
-  network can't be set up, the app doesn't start.
+| Setting | The app can reach |
+|---|---|
+| `internet` (default) | the public internet only |
+| `isolated` | the internet, your local network, the private networks behind your VPNs, and your computer's own network addresses (not its `localhost`) |
+| `shared` | everything your computer can, including its `localhost` |
+| `none` | nothing |
+
+- **Internet only** (`internet`, the default): the app has its own network,
+  connected to the internet through pasta, plus a packet filter (nftables)
+  that refuses every private, link-local or reserved address and every network
+  your computer is in. So it can reach websites, APIs, its update server and
+  servers on the internet over ssh, but not your computer (not even services
+  listening on its LAN or VPN address), not your router, NAS or printers, and
+  not your VPNs' private networks: Tailscale (100.64.0.0/10,
+  fd7a:115c:a1e0::/48), WireGuard or corporate networks at private addresses.
+  The filter is set up from outside the sandbox and nothing inside can change
+  it. Its internet traffic takes your computer's normal route: with a
+  full-tunnel VPN such as Cloudflare WARP on, it goes through that VPN (WARP
+  refuses traffic that bypasses it). So services on public addresses that let
+  in whoever comes through your VPN, such as company apps behind Cloudflare
+  Access that trust your WARP device, stay reachable to the app. The list of
+  your computer's networks is read when the app starts.
+- **Internet + local networks + VPNs** (`isolated`): the same own network
+  without the filter. It can also reach devices on your local network, your
+  VPNs' private networks (for example other machines on your tailnet), and
+  services on your computer that listen on its network addresses (Docker or VM
+  bridges, its LAN or VPN address). It can't reach programs that listen only on
+  `localhost` (databases, development servers, local admin APIs ...). Use it
+  for an app that has to talk to your other devices.
 - **Shared**: your computer's network as it is. The app can reach everything on
   `localhost`, and also your computer's "abstract" sockets, which can include
   XWayland's X11 socket. Choose this only for an app that really needs to talk to
   something running on your computer.
+- **None**: no network at all.
 
-Change it with `--configure`. A `NETWORK=` value in `sandbox.conf` other than
-`isolated` or `shared` (a typo) is reported and treated as isolated.
+In all but shared, nothing can connect in to the app. If the network can't be
+set up, the app doesn't start. Change it with `--configure`. A `NETWORK=` value
+in `sandbox.conf` other than these four (a typo) is reported and treated as
+isolated.
 
 ## Downloads folder
 
@@ -175,6 +207,9 @@ STOP_GRACE=10              seconds the app gets to quit when stopped, before it 
 WAYLAND_UNRESTRICTED=1     give the app the desktop's own Wayland socket (it can then read
                            the clipboard at any time); only if the desktop can't provide a
                            restricted one
+PIPEWIRE=1                 also give the app the PipeWire socket itself: cameras,
+                           screen-sharing streams and control over every app's audio
+                           (AUDIO=1 alone gives only the PulseAudio socket)
 CATEGORIES="Development;"  app menu categories
 ```
 
@@ -200,6 +235,17 @@ CATEGORIES="Development;"  app menu categories
 - **"... is already running"**: something the app started is probably still
   running in its sandbox, even if there is no window. Stop it with
   `appimage-sandbox.sh --dir <folder> --stop`.
+- **"... is still running" notification**: the app closed, but processes it
+  started are still running in its sandbox (the notification names them). That
+  is normal for a self-update (the new version is starting) or a background
+  helper. "Stop it" in the notification, or `--stop`, ends them.
+- **"could not set up the sandbox network filter"** (internet only): nft
+  couldn't load its rules into the sandbox's network. Check that `nft` is
+  installed and that the kernel has nf_tables (`sudo modprobe nf_tables`), or
+  choose another network with `--configure`.
+- **No sound with `AUDIO=1`**: the app gets the PulseAudio socket. On PipeWire,
+  that comes from `pipewire-pulse`. An app that only talks to PipeWire itself
+  needs `PIPEWIRE=1`.
 - **A tool inside complains about a missing file in `/etc`**: the sandbox sees
   only part of your `/etc`. Add the entry with `ETC_EXTRA=( name )` in
   `sandbox.conf`.
@@ -216,8 +262,9 @@ CATEGORIES="Development;"  app menu categories
 
 The sandbox gives the app its own namespaces, a minimal view of the file system,
 no X11, no D-Bus, no use of the kernel keyring (keyring calls are refused; key
-names stay visible in `/proc/keys`, their contents don't), a restricted Wayland socket
-and (by default) no access to your computer's localhost. The script never runs
+names stay visible in `/proc/keys`, their contents don't), fewer kernel features
+to attack (io_uring, userfaultfd, perf events), a restricted Wayland socket
+and (by default) a network that reaches only the public internet. The script never runs
 the app's files on your computer. It also knows what it doesn't protect against
 (for example kernel bugs, or the app reading the clipboard while its window has
 focus).
@@ -225,7 +272,9 @@ focus).
 The restricted Wayland socket keeps the app from reading the clipboard at any
 time only if the desktop hides the clipboard-manager protocol from sandboxed
 apps: KWin 6.8 and newer do, older KWin doesn't. Setup and `--configure` warn
-about older KWin versions. [SECURITY.md](SECURITY.md) explains every choice and the accepted
+about older KWin versions. On older KWin, also be careful when pasting into a
+terminal while a sandboxed app runs: the app can replace what you copied with a
+command of its own. [SECURITY.md](SECURITY.md) explains every choice and the accepted
 trade-offs.
 
 ## Tests

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make-standin.sh OUT [--name N] [--id ID] [--version V] [--icon] [--fail-extract] [--hang-extract] [--probe]
+# make-standin.sh OUT [--name N] [--id ID] [--version V] [--icon] [--svg-icon] [--fail-extract] [--hang-extract] [--probe]
 #
 # Builds a stand-in "AppImage": a shell stub with a tar payload after a
 # __PAYLOAD__ line. It behaves like the parts of an AppImage the script uses:
@@ -12,16 +12,20 @@
 # --fail-extract: --appimage-extract prints an error and fails.
 # --hang-extract: --appimage-extract never returns (it runs "sleep 987").
 # --probe: at extract time the .desktop Name reports whether keyctl works and which
-#          file descriptors the extracting process has (identify/extractor sandboxes).
+#          file descriptors the extracting process has (identify/extractor sandboxes),
+#          and $HOME/.probe-env lists its PATH, its runtime folder and whether it has
+#          /dev/dri and a network interface.
+# --icon: a PNG icon; --svg-icon: only an SVG icon.
 set -euo pipefail
 out=$1; shift
-name=Standin id=Standin version=1.0 icon=0 fail=0 hang=0 probe=0
+name=Standin id=Standin version=1.0 icon=0 svgicon=0 fail=0 hang=0 probe=0
 while (( $# )); do
   case $1 in
     --name) name=$2; shift 2 ;;
     --id) id=$2; shift 2 ;;
     --version) version=$2; shift 2 ;;
     --icon) icon=1; shift ;;
+    --svg-icon) svgicon=1; shift ;;
     --fail-extract) fail=1; shift ;;
     --hang-extract) hang=1; shift ;;
     --probe) probe=1; shift ;;
@@ -53,6 +57,11 @@ if [[ $icon == 1 ]]; then
   printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' \
     >"$p/usr/share/icons/hicolor/32x32/apps/$id.png"
 fi
+if [[ $svgicon == 1 ]]; then
+  mkdir -p "$p/usr/share/icons/hicolor/scalable/apps"
+  printf '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#3a6"/></svg>\n' \
+    >"$p/usr/share/icons/hicolor/scalable/apps/$id.svg"
+fi
 {
   cat <<STUB
 #!/bin/sh
@@ -77,6 +86,11 @@ print("EPERM" if r == -1 and ctypes.get_errno() == 1 else "OPEN")' 2>/dev/null |
     f=\$(awk -v s="\$self" '{ for (i = 2; i < NF; i++) if (\$i == "->" && \$(i + 1) != s) print \$(i - 1) }' .standin-fds | sort -n | tr '\n' '.')
     rm -f .standin-fds
     sed -i "s/^Name=.*/Name=Probe \$k fds \$f/" squashfs-root/*.desktop
+    { echo "PATH \$PATH"
+      echo "RUN \$(ls -A "\${XDG_RUNTIME_DIR:-/nonexistent}" 2>/dev/null | tr '\n' ' ') \$(ls -A "\${XDG_RUNTIME_DIR:-/nonexistent}/pulse" 2>/dev/null)"
+      if [ -e /dev/dri ]; then echo "DRI yes"; else echo "DRI no"; fi
+      echo "IFACES \$(grep -v "^ *lo:" /proc/net/dev | grep -c ":")"
+    } >"\$HOME/.probe-env" 2>/dev/null || true
   fi
   exit 0
 fi

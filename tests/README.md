@@ -18,7 +18,8 @@ exits 0 only if no scenario failed.
 Needs: bash, `/usr/bin/python3`, util-linux (`script`, `flock`, `setsid`),
 coreutils, OpenSSH client tools (`ssh`, `ssh-keygen`, `ssh-agent`, `ssh-add`),
 unprivileged user namespaces, and bubblewrap. pasta (package passt) is only
-needed for the one scenario that tries the real thing; the others use fakes.
+needed for the two scenarios that try the real thing (the internet-only one
+also needs nft, package nftables); the others use fakes.
 
 ### bubblewrap and pasta
 
@@ -64,8 +65,10 @@ scenario each:
   payload. It supports `--appimage-extract`, extract-and-run, a simulated
   self-update (`--simulate-update`), a `--probe` variant that reports, in its
   menu name, whether the kernel keyring works and which file descriptors it got
-  while being inspected, and variants whose `--appimage-extract` fails
-  (`--fail-extract`) or never returns (`--hang-extract`). Its `AppRun` runs
+  while being inspected (and writes `~/.probe-env`: its PATH, runtime folder,
+  GPU devices, network interfaces), variants whose `--appimage-extract` fails
+  (`--fail-extract`) or never returns (`--hang-extract`), and an SVG-only icon
+  (`--svg-icon`). Its `AppRun` runs
   `~/standin.cmd` (written by a test).
 - `fake-compositor.py`: a fake Wayland compositor with just enough protocol for
   `wp_security_context_v1`. It checks the script's messages strictly, and hides
@@ -83,12 +86,14 @@ A scenario may only be skipped for these environment limits, and prints why:
 - `crypto_policies`: the system has no `/etc/crypto-policies` openssh file
   (it isn't a Red Hat style system).
 - `isolated_real_pasta`: no pasta binary is available.
+- `network_internet`: no pasta binary, or no nft, is available.
 - `signal_during_startup`: a bubblewrap in `/usr/local/bin` is used, which the
   test can't wrap to slow down sandbox start-up.
 
 Some scenarios adapt instead of skipping, and say so in their output: the
-real-pasta scenario accepts either a working isolated network or a refusal to
-start; the machine-id check is left out when the host's `/etc/machine-id` is
+real-pasta scenarios accept either a working network or a refusal to start;
+the SVG icon scenario expects a converted PNG if an SVG converter is installed,
+else the generic icon; the machine-id check is left out when the host's `/etc/machine-id` is
 empty. Missing bubblewrap, python3, `script` or a broken stand-in builder are
 failures, never skips.
 
@@ -104,7 +109,9 @@ checked on a real desktop:
 - A real Electron app: start-up with Chromium's own sandbox under
   the seccomp filter, GPU, its daemon, its self-update, and a graceful stop.
 - Isolated networking with a working pasta: DNS, HTTPS, host 127.0.0.1 out of
-  reach, the start gate with a real pasta. (Where `/dev/net/tun` can't be opened,
+  reach, the start gate with a real pasta. (The internet-only scenario checks
+  that private and VPN addresses are refused at once and that the app can't
+  remove the filter; it doesn't need the internet itself.) (Where `/dev/net/tun` can't be opened,
   the real-pasta scenario only checks that the app does not start.)
 - Whether the `/etc` allow-list is enough for the tools an app runs on a given
   distribution. (HTTPS is checked offline only: the sandbox loads the same CA

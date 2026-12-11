@@ -39,6 +39,9 @@
 #
 # Settings you can add to sandbox.conf by hand (--configure keeps them):
 #   WAYLAND_UNRESTRICTED=1   give the app the desktop's own Wayland socket (see below)
+#   PIPEWIRE=1               also give it the PipeWire socket itself (cameras, screen-
+#                            sharing streams, the whole audio graph); AUDIO=1 alone
+#                            gives only the PulseAudio socket
 #   ETC_EXTRA=( krb5.conf )  more of /etc for this app (names inside /etc, patterns ok)
 #   STOP_GRACE=10            seconds the app gets to quit when stopped, before it's killed
 #   CATEGORIES="Development;"  menu categories
@@ -60,10 +63,13 @@
 # refuse: KWin does from 6.8 (setup warns about older KWin). If the desktop
 # can't provide such a socket the script refuses to run, unless you put
 # WAYLAND_UNRESTRICTED=1 in sandbox.conf.
-# Network: "isolated" (default) = its own network with full internet access,
-# but services on this computer's localhost (127.0.0.1) are out of reach;
-# "shared" = this computer's network as is. pasta (package passt) must be
-# installed either way: the script refuses to run without it.
+# Network: "internet" (default) = its own network that reaches the internet
+# only: not this computer, not your local network, not your VPNs' private
+# networks (needs nft, package nftables); "isolated" = its own network that
+# also reaches your local network and VPNs, but not this computer's localhost
+# (127.0.0.1); "shared" = this computer's network as is; "none" = offline.
+# pasta (package passt) must be installed whatever the choice: the script
+# refuses to run without it.
 # ssh-agent and audio are off unless you enable them during setup.
 # X11 is never offered (it lets any client read other windows' keystrokes).
 #
@@ -80,11 +86,15 @@ APP_ID=""               # which app this folder belongs to (set automatically)
 NAME=""                 # menu / notification name (default: from the AppImage)
 CATEGORIES=""           # menu categories, e.g. "Development;" (default: from the AppImage)
 SSH_AGENT=0             # 1 = forward your ssh-agent socket (app can USE loaded keys)
-AUDIO=0                 # 1 = PipeWire/PulseAudio sockets (playback AND microphone; with
-                        #     PipeWire also camera and screen-sharing streams)
+AUDIO=0                 # 1 = the PulseAudio socket (playback AND microphone, and what
+                        #     other apps play)
+PIPEWIRE=0              # 1 = also the PipeWire socket itself (cameras, screen-sharing
+                        #     streams, the whole audio graph)
 GPU=1                   # 1 = GPU acceleration (/dev/dri, NVIDIA devices)
 DOWNLOADS=0             # 1 = share your Downloads folder, read AND write (at /host/Downloads inside)
-NETWORK=isolated        # isolated = own network, internet only (needs pasta) | shared = this computer's
+NETWORK=internet        # internet = own network, public internet only (needs pasta and nft)
+                        # isolated = own network, also local network and VPNs (needs pasta)
+                        # shared = this computer's | none = no network
 WAYLAND_UNRESTRICTED=0  # 1 = give the app the desktop's own Wayland socket (it may then use
                         #     privileged features, e.g. read the clipboard at any time)
 EXTRA_ARGS=()           # extra arguments always passed to the app
@@ -196,6 +206,7 @@ BWRAP_PID=""            # the running sandbox (run_in_sandbox)
 INFO_FILE=""            # bwrap's --info-fd output for it
 NET_HELPER_PID=""
 TIMER_PID=""
+LINGER_PID=""           # linger_watch (run mode, no terminal)
 STOPPING=0              # 1 = a stop was requested (signal)
 STOP_SIG=0
 GOT_SIGNAL=0
@@ -214,6 +225,7 @@ on_exit() {
   trap - TERM INT HUP USR1
   kill_child "$TIMER_PID" TERM
   kill_child "$NET_HELPER_PID" TERM
+  kill_child "$LINGER_PID" TERM
   kill_child "$BWRAP_PID" KILL
   if [[ -n $PID_FILE && $(cat -- "$PID_FILE" 2>/dev/null) == "$$" ]]; then rm -f -- "$PID_FILE"; fi
   if (( ${#CLEANUP[@]} > 0 )); then rm -rf -- "${CLEANUP[@]}" 2>/dev/null || true; fi
@@ -380,10 +392,11 @@ if [[ -f $CONF ]]; then
   source "$CONF"
 fi
 LABEL="${NAME:-$FOLDER_NAME}"
-if [[ ${NETWORK:-} != isolated && ${NETWORK:-} != shared ]]; then
-  notify "NETWORK='$(printable "${NETWORK:-}")' in sandbox.conf is neither isolated nor shared; using isolated"
-  NETWORK=isolated
-fi
+case ${NETWORK:-} in
+  internet|isolated|shared|none) ;;
+  *) notify "NETWORK='$(printable "${NETWORK:-}")' in sandbox.conf is not one of internet, isolated, shared, none; using isolated"
+     NETWORK=isolated ;;
+esac
 if [[ ! $STOP_GRACE =~ ^[0-9]{1,3}$ ]]; then
   notify "STOP_GRACE='$(printable "$STOP_GRACE")' in sandbox.conf isn't a number of seconds (0-999); using $DEFAULT_STOP_GRACE"
   STOP_GRACE=$DEFAULT_STOP_GRACE
@@ -524,7 +537,7 @@ write_conf() {
       echo "# sandbox.conf - settings for this app folder, sourced on every launch."
       echo "# Written by the setup questions; change them with: $ME --configure"
       echo "# (or edit by hand - it's bash). APP_ID ties this folder to one app."
-      echo "# Hand-edit settings (kept by --configure): WAYLAND_UNRESTRICTED=1,"
+      echo "# Hand-edit settings (kept by --configure): WAYLAND_UNRESTRICTED=1, PIPEWIRE=1,"
       echo "# ETC_EXTRA=( name ... ), STOP_GRACE=seconds, CATEGORIES=\"...\"; see $ME --help."
     fi
     for k in "${MANAGED_KEYS[@]}"; do
@@ -565,8 +578,10 @@ run_setup() {   # $1 = suggested name
   echo "   agent. While running it can USE those keys (not copy them)."
   ask_yn SSH_AGENT "   Forward your ssh-agent?"
   echo
-  echo "3. Audio: sound output AND microphone access (PipeWire / PulseAudio)."
-  echo "   Through PipeWire the app can also see camera and screen-sharing streams."
+  echo "3. Audio: sound output AND microphone access (the PulseAudio socket, which"
+  echo "   PipeWire provides too). The app can also record what other apps play."
+  echo "   Cameras and screen-sharing streams stay out of reach unless you add"
+  echo "   PIPEWIRE=1 to sandbox.conf."
   ask_yn AUDIO "   Allow audio?"
   echo
   echo "4. GPU acceleration: smoother graphics; exposes the GPU driver to the app."
@@ -581,44 +596,60 @@ run_setup() {   # $1 = suggested name
   fi
   echo
   cat <<'EOF'
-6. Network. Both choices give the app full internet access: websites, online
-   services and APIs, downloads, its own updates, and outgoing SSH to other
-   machines. They differ in what the app can reach on THIS computer.
+6. Network. What the app can reach:
 
-   Isolated (recommended)
-     The app gets its own private network, connected to the internet through
-     pasta. Programs on this computer that listen only on "localhost"
-     (127.0.0.1) are out of its reach, for example:
-       - databases and development servers you run locally
-       - Docker or Podman APIs, and other local admin tools
-       - other apps' local control ports, such as the same app (or its
-         background server) running outside this sandbox
-       - the printing service's web page (localhost:631)
-     Many of these accept anyone who can connect, with no password. From an
-     isolated sandbox, a misbehaving app can't use them to act outside it.
-     Nothing on this computer or your network can connect in to the app
-     either, and ports it opens never clash with ports in use outside it.
-     It can still reach other devices on your local network, like any
-     device on that network can.
+   1) Internet only (recommended)
+      Websites, online services and APIs, its own updates, outgoing SSH to
+      servers on the internet. Nothing else: not this computer (not even
+      services that listen on its network addresses), not devices on your
+      local network (router, NAS, printers), and not the private networks
+      behind your VPNs (Tailscale, WireGuard, corporate networks: anything at
+      a private address). Its internet traffic takes this computer's normal
+      route, so it goes through a full-tunnel VPN (such as Cloudflare WARP)
+      when one is on. Needs nft (package nftables).
 
-   Shared
-     The app uses this computer's network exactly as it is, like a normal
-     program. It can connect to everything listed above, and any server it
-     starts can be reached from this computer (and, depending on how it
-     listens, from your network). It also gets this computer's "abstract"
-     sockets (local services that don't use a file). Where XWayland runs,
-     that includes its X11 socket, through which the app could read and type
-     into other X11 windows, such as a terminal - that is as good as running
-     commands outside the sandbox. A D-Bus bus listening on such a socket
-     would let it start programs outside the sandbox too. Only choose this
-     for an app that really needs to talk to something running on this
-     computer.
+   2) Internet + local networks + VPNs ("isolated")
+      Also devices on your local network, the private networks behind your
+      VPNs, and services on this computer that listen on its network
+      addresses (Docker or VM bridges, its LAN or VPN address). Not programs
+      that listen only on "localhost" (127.0.0.1): databases, development
+      servers, Docker or Podman APIs, other apps' local control ports ...
+      Many of those accept anyone who can connect, with no password.
+
+   3) Shared
+      This computer's network exactly as it is, like a normal program: also
+      everything on localhost, and this computer's "abstract" sockets (local
+      services that don't use a file). Where XWayland runs, that includes
+      its X11 socket, through which the app could read and type into other
+      X11 windows, such as a terminal - as good as running commands outside
+      the sandbox. A D-Bus bus listening on such a socket would let it start
+      programs outside the sandbox too. Only for an app that really needs to
+      talk to something running on this computer.
+
+   4) None
+      No network at all.
+
+   In 1, 2 and 4 nothing can connect in to the app, and ports it opens never
+   clash with ports in use outside it.
 
 EOF
-  local iso=1
-  [[ $NETWORK == isolated ]] || iso=0
-  ask_yn iso "   Isolate the network? (n = shared)"
-  if [[ $iso == 1 ]]; then NETWORK=isolated; else NETWORK=shared; fi
+  local cur n
+  while :; do
+    case $NETWORK in internet) cur=1 ;; isolated) cur=2 ;; shared) cur=3 ;; *) cur=4 ;; esac
+    read -r -p "   Network [$cur]: " a || a=""
+    case ${a:-$cur} in
+      1) n=internet ;; 2) n=isolated ;; 3) n=shared ;; 4) n=none ;;
+      *) echo "   Please answer 1, 2, 3 or 4."; continue ;;
+    esac
+    if [[ $n == internet ]] && ! find_nft; then
+      echo "   Internet only needs nft, which isn't installed (sudo apt install nftables)."
+      echo "   Install it and answer 1 again, or choose another."
+      NETWORK=isolated
+      continue
+    fi
+    NETWORK=$n
+    break
+  done
   echo
   echo "7. Downloads folder: share YOUR Downloads folder (${DL_HOST:-~/Downloads}) with the"
   echo "   app, so its file dialogs can open files from it and save files into it."
@@ -814,28 +845,58 @@ if [[ -x /usr/bin/python3 ]]; then PYTHON=/usr/bin/python3
 elif p=$(command -v python3) && p=$(readlink -f "$p") && [[ $p == /usr/* ]]; then PYTHON=$p
 fi
 [[ -n $PYTHON ]] || die "python3 (the distro's, under /usr) is required: sudo apt install python3"
+# nft (package nftables), for NETWORK=internet: the distro's, like python3.
+NFT=""
+find_nft() {
+  local p
+  [[ -z $NFT ]] || return 0
+  for p in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
+    if [[ -x $p ]]; then NFT=$p; return 0; fi
+  done
+  if p=$(command -v nft) && p=$(readlink -f "$p") && [[ $p == /usr/* ]]; then NFT=$p; return 0; fi
+  return 1
+}
 
 # A private folder for this run's temporary files (removed on exit).
 WORK="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/appimage-sandbox.XXXXXX")"
 CLEANUP+=("$WORK")
 
-# --- seccomp: no kernel keyring inside the sandbox ------------------------------------------
+# --- seccomp: no kernel keyring, and less kernel to attack ------------------------------------
 # The sandbox would otherwise share your session keyring: keys there (and in your
 # user keyring) can be read by id. A seccomp filter makes keyctl, add_key and
 # request_key fail with EPERM, for 64-bit and 32-bit (compat) programs alike.
+# It also refuses calls that apps don't need and that are frequent sources of
+# kernel bugs or tricks:
+#   ENOSYS ("not available", so programs fall back to the usual calls):
+#     io_uring_setup/enter/register, userfaultfd, perf_event_open
+#   EPERM: kexec_load, kexec_file_load, open_by_handle_at (they need privileges
+#     the sandbox never has anyway), and the ioctls TIOCSTI (typing into a
+#     terminal) and TIOCLINUX (console control)
 # Raw classic BPF, written by python3 (nothing to install); bwrap loads it.
 # The generator also runs on its own in tests/bpf-check.py (keep the markers).
 SECCOMP_GEN=$(cat <<'SECCOMP_GEN'
 import os, struct, sys
 LD_W_ABS, JEQ_K, RET_K = 0x20, 0x15, 0x06
-ALLOW, ERRNO, KILL_PROCESS, EPERM = 0x7fff0000, 0x00050000, 0x80000000, 1
+ALLOW, ERRNO, KILL_PROCESS = 0x7fff0000, 0x00050000, 0x80000000
+EPERM, ENOSYS = 1, 38
 X32 = 0x40000000
-# host machine -> [(AUDIT_ARCH_*, [add_key, request_key, keyctl ...])]
+TIOCSTI, TIOCLINUX = 0x5412, 0x541c
+ARG1_LOW = 24          # seccomp_data.args[1], low 32 bits (all supported CPUs are little-endian)
+def calls(keyring, privileged, unneeded):
+    return {**{n: EPERM for n in keyring + privileged}, **{n: ENOSYS for n in unneeded}}
+# host machine -> [(AUDIT_ARCH_*, {syscall: errno}, [ioctl syscall numbers])]
+#   keyring:    add_key, request_key, keyctl
+#   privileged: kexec_load, kexec_file_load, open_by_handle_at
+#   unneeded:   io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, perf_event_open
 TABLES = {
-    "x86_64":  [(0xc000003e, [248, 249, 250, X32 | 248, X32 | 249, X32 | 250]),
-                (0x40000003, [286, 287, 288])],
-    "aarch64": [(0xc00000b7, [217, 218, 219]),
-                (0x40000028, [309, 310, 311])],
+    "x86_64": [(0xc000003e,
+                {**calls([248, 249, 250], [246, 320, 304], [425, 426, 427, 323, 298]),
+                 **calls([X32 | 248, X32 | 249, X32 | 250], [X32 | 528, X32 | 320, X32 | 304],
+                         [X32 | 425, X32 | 426, X32 | 427, X32 | 323, X32 | 298])},
+                [16, X32 | 514]),
+               (0x40000003, calls([286, 287, 288], [283, 342], [425, 426, 427, 374, 336]), [54])],
+    "aarch64": [(0xc00000b7, calls([217, 218, 219], [104, 294, 265], [425, 426, 427, 282, 241]), [29]),
+                (0x40000028, calls([309, 310, 311], [347, 401, 371], [425, 426, 427, 388, 364]), [54])],
 }
 def ins(code, k, jt=0, jf=0):
     return struct.pack("=HBBI", code, jt, jf, k)
@@ -844,14 +905,18 @@ if machine not in TABLES:
     print(f"unsupported CPU architecture {machine}", file=sys.stderr)
     sys.exit(3)
 prog = []
-for arch, nrs in TABLES[machine]:
+for arch, nrs, ioctls in TABLES[machine]:
     block = [ins(LD_W_ABS, 0)]                                  # seccomp_data.nr
-    for i, nr in enumerate(nrs):
-        block.append(ins(JEQ_K, nr, jt=len(nrs) - i))           # -> the EPERM below
-    block += [ins(RET_K, ALLOW), ins(RET_K, ERRNO | EPERM)]
+    for nr, err in nrs.items():
+        block += [ins(JEQ_K, nr, jf=1), ins(RET_K, ERRNO | err)]
+    for nr in ioctls:                                           # ioctl: look at the request
+        block += [ins(JEQ_K, nr, jf=5), ins(LD_W_ABS, ARG1_LOW),
+                  ins(JEQ_K, TIOCSTI, jt=2), ins(JEQ_K, TIOCLINUX, jt=1),
+                  ins(RET_K, ALLOW), ins(RET_K, ERRNO | EPERM)]
+    block.append(ins(RET_K, ALLOW))
     prog += [ins(LD_W_ABS, 4), ins(JEQ_K, arch, jf=len(block))] + block   # seccomp_data.arch
 prog.append(ins(RET_K, KILL_PROCESS))                           # an architecture not listed
-expected = sum(len(n) + 5 for _, n in TABLES[machine]) + 1
+expected = sum(4 + 2 * len(n) + 6 * len(i) for _, n, i in TABLES[machine]) + 1
 assert len(prog) == expected
 sys.stdout.buffer.write(b"".join(prog))
 SECCOMP_GEN
@@ -1141,7 +1206,7 @@ add_downloads() {
   # and apps save downloads there by default.
   dirs="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/appimage-sandbox-user-dirs.dirs}"
   dirs=${dirs:-$DIR/.sandbox-user-dirs.dirs}
-  printf 'XDG_DOWNLOAD_DIR="%s"\n' "$HOST_DOWNLOADS_IN" >"$dirs"
+  write_atomic "$dirs" "XDG_DOWNLOAD_DIR=\"$HOST_DOWNLOADS_IN\""$'\n'
   args+=(--bind "$DL_HOST" "$HOST_DOWNLOADS_IN"
          --ro-bind "$dirs" "$HOME/.config/user-dirs.dirs")
 }
@@ -1166,9 +1231,33 @@ ETC_ALLOW=(
   pulse pipewire alsa asound.conf
   gtk-2.0 gtk-3.0 gtk-4.0
 )
+# Files shared from /etc that you can read only because of a group you belong to
+# (e.g. /etc/ssl/private with group ssl-cert). The sandbox keeps your groups
+# (an unprivileged sandbox can't drop them), so it could read them too.
+# Prints "d PATH" (a folder only such a group may enter) or "f PATH", NUL-separated.
+group_only_paths() {   # group_only_paths PATH...
+  local kind gid p IFS=$' \t\n'
+  local -A mine=()
+  for gid in $(id -G); do mine[$gid]=1; done
+  (( $# )) || return 0
+  while IFS= read -r -d '' kind && IFS= read -r -d '' p; do
+    gid=${kind#* }
+    [[ -n ${mine[$gid]-} ]] && printf '%s\0%s\0' "${kind%% *}" "$p"
+  done < <(find "$@" \( -type d ! -perm -o=x -perm -g=x -printf 'd %G\0%p\0' -prune \) -o \
+                     \( -type f ! -perm -o=r -perm -g=r -printf 'f %G\0%p\0' \) 2>/dev/null)
+}
+# Writes CONTENT to FILE through a new file renamed into place: a sandbox that
+# already has FILE mounted keeps the copy it started with.
+write_atomic() {   # write_atomic FILE CONTENT
+  local tmp
+  tmp=$(mktemp "$1.new.XXXXXX")
+  printf '%s' "$2" >"$tmp"
+  chmod 0644 -- "$tmp"
+  mv -f -- "$tmp" "$1"
+}
 etc_args() {   # etc_args ARRAY-NAME: appends the sandbox's /etc to that array
   local -n _to=$1
-  local e p mid IFS=
+  local e p mid kind IFS= shared=()
   _to+=(--tmpfs /etc)
   shopt -s nullglob
   for e in "${ETC_ALLOW[@]}" "${ETC_EXTRA[@]}"; do
@@ -1181,10 +1270,16 @@ etc_args() {   # etc_args ARRAY-NAME: appends the sandbox's /etc to that array
       # A symlink is recreated as it is (e.g. localtime, os-release, resolv.conf);
       # a file or folder is shared read-only.
       if [[ -L $p ]]; then _to+=(--symlink "$(readlink "$p")" "$p")
-      elif [[ -e $p ]]; then _to+=(--ro-bind "$p" "$p"); fi
+      elif [[ -e $p ]]; then _to+=(--ro-bind "$p" "$p"); shared+=("$p"); fi
     done
   done
   shopt -u nullglob
+  # Hidden again: what only a group membership lets you read (an empty folder
+  # or file in its place).
+  while IFS= read -r -d '' kind && IFS= read -r -d '' p; do
+    if [[ $kind == d ]]; then _to+=(--tmpfs "$p" --remount-ro "$p")
+    else _to+=(--ro-bind /dev/null "$p"); fi
+  done < <(group_only_paths "${shared[@]}")
   # machine-id: not this computer's. A stable id of its own for this app folder.
   if [[ -s /etc/machine-id ]]; then
     if [[ -d $HOST_RUNDIR && -w $HOST_RUNDIR ]]; then
@@ -1192,7 +1287,7 @@ etc_args() {   # etc_args ARRAY-NAME: appends the sandbox's /etc to that array
     else
       mid="$DIR/.sandbox-machine-id"
     fi
-    { cat /etc/machine-id; printf '%s' "$DIR"; } | sha256sum | cut -c1-32 >"$mid"
+    write_atomic "$mid" "$({ cat /etc/machine-id; printf '%s' "$DIR"; } | sha256sum | cut -c1-32)"$'\n'
     _to+=(--ro-bind "$mid" /etc/machine-id)
   fi
 }
@@ -1208,8 +1303,14 @@ user_copy() {   # user_copy FILE COPY
     mv -f -- "$tmp" "$2"
   fi
 }
+# PATH for the script's own commands inside a sandbox: the system's only
+# (home/.local/bin is app-writable).
+SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Sets args (the app and --shell) and hargs (the short helper sandboxes:
+# identifying the installed AppImage, reading its menu data, --add-ssh-host).
+# Helpers get no GPU, network, ssh-agent or audio, and the system's PATH.
 build_args() {
-  local d n s agent rc_target v
+  local d n s agent rc_target v priv=()
   args=(
     --unshare-all                      # new user/pid/ipc/uts/cgroup/network namespaces
     --die-with-parent
@@ -1244,23 +1345,25 @@ build_args() {
     --remount-ro /sys
   )
   if [[ $GPU == 1 ]]; then
-    args+=(--dev-bind-try /dev/dri /dev/dri)
-    for n in /dev/nvidia*; do [[ -e $n ]] && args+=(--dev-bind "$n" "$n"); done
+    priv+=(--dev-bind-try /dev/dri /dev/dri)
+    for n in /dev/nvidia*; do [[ -e $n ]] && priv+=(--dev-bind "$n" "$n"); done
   fi
 
   # /etc/resolv.conf is often a symlink into /run (systemd-resolved, NetworkManager)
   rc_target="$(readlink -f /etc/resolv.conf || true)"
   if [[ $NETWORK == shared ]]; then
-    args+=(--share-net --ro-bind-try /run/systemd/resolve /run/systemd/resolve)
+    priv+=(--share-net --ro-bind-try /run/systemd/resolve /run/systemd/resolve)
     if [[ $rc_target == /run/* && -e $rc_target ]]; then
-      args+=(--ro-bind "$rc_target" "$rc_target")
+      priv+=(--ro-bind "$rc_target" "$rc_target")
     fi
-  else
+  elif [[ $NETWORK == internet || $NETWORK == isolated ]]; then
     # Own network namespace (pasta connects it to the internet when the app runs).
     # DNS goes to an address that pasta forwards to your normal resolver.
+    # (Written atomically: running sandboxes keep the copy they started with,
+    # which matters when folders use different DNS_FORWARD_ADDR values.)
     local resolv="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/appimage-sandbox-resolv.conf}"
     resolv=${resolv:-$DIR/.sandbox-resolv.conf}
-    printf 'nameserver %s\n' "$DNS_FORWARD_ADDR" >"$resolv"
+    write_atomic "$resolv" "nameserver $DNS_FORWARD_ADDR"$'\n'
     args+=(--ro-bind "$resolv" "${rc_target:-/etc/resolv.conf}")
   fi
 
@@ -1279,6 +1382,7 @@ build_args() {
       user_copy "$f" "$sshd/$(basename -- "$f")"
     done
     for f in "$sshd"/*; do                   # drop files no longer on the host
+      [[ $f != *.new.?????? ]] || continue   # another launch's copy, being written
       if [[ -e $f && ! -e /etc/ssh/ssh_config.d/$(basename -- "$f") ]]; then rm -f -- "$f"; fi
     done
     args+=(--ro-bind "$sshd" /etc/ssh/ssh_config.d)
@@ -1336,22 +1440,29 @@ build_args() {
       if [[ -n $s && -S $s ]]; then agent=$s; break; fi
     done
     if [[ -n $agent ]]; then
-      args+=(--ro-bind "$agent" "$RUNDIR/ssh-agent.sock" --setenv SSH_AUTH_SOCK "$RUNDIR/ssh-agent.sock")
+      priv+=(--ro-bind "$agent" "$RUNDIR/ssh-agent.sock" --setenv SSH_AUTH_SOCK "$RUNDIR/ssh-agent.sock")
     elif [[ $MODE == run ]]; then
       notify "no ssh-agent found; SSH logins from $LABEL won't have your keys"
     fi
   fi
 
+  # Audio: the PulseAudio socket (PipeWire provides one through pipewire-pulse).
+  # Unlike the PipeWire socket it doesn't expose cameras, screen-sharing
+  # streams or control over other apps' streams' wiring; PIPEWIRE=1 adds that one.
   if [[ $AUDIO == 1 ]]; then
-    if [[ -S $HOST_RUNDIR/pipewire-0 ]]; then
-      args+=(--ro-bind "$HOST_RUNDIR/pipewire-0" "$RUNDIR/pipewire-0")
-    fi
     if [[ -S $HOST_RUNDIR/pulse/native ]]; then
-      args+=(--ro-bind "$HOST_RUNDIR/pulse/native" "$RUNDIR/pulse/native"
+      priv+=(--ro-bind "$HOST_RUNDIR/pulse/native" "$RUNDIR/pulse/native"
              --setenv PULSE_SERVER "unix:$RUNDIR/pulse/native")
+    elif [[ $MODE == run && $PIPEWIRE != 1 ]]; then
+      notify "no PulseAudio socket ($HOST_RUNDIR/pulse/native), so $LABEL gets no sound. On PipeWire, install pipewire-pulse; or give it the PipeWire socket itself with PIPEWIRE=1 in $CONF"
     fi
   fi
-  args+=(--remount-ro /etc)              # last: everything above has been put in place
+  if [[ $PIPEWIRE == 1 && -S $HOST_RUNDIR/pipewire-0 ]]; then
+    priv+=(--ro-bind "$HOST_RUNDIR/pipewire-0" "$RUNDIR/pipewire-0")
+  fi
+  args+=(--remount-ro /etc)              # everything in /etc has been put in place
+  hargs=("${args[@]}" --setenv PATH "$SYS_PATH")
+  args+=("${priv[@]}")
 }
 
 # --- which app is this? ----------------------------------------------------------------------
@@ -1402,7 +1513,10 @@ identify_dropped() {
   etc_args a
   a+=(--remount-ro /etc)
   errf=$(mktemp "$WORK/identify.XXXXXX")
-  out=$(spawn_bwrap "${a[@]}" -- /bin/sh -c "$ID_SNIPPET" sh /tmp/candidate.AppImage </dev/null 2>"$errf" | head -c 4096) || rc=$?
+  # Its output is capped (stdout and stderr: 4 KB kept each, the rest of stderr is
+  # read and dropped): $WORK is in memory, shared with your desktop's runtime files.
+  out=$( { spawn_bwrap "${a[@]}" -- /bin/sh -c "$ID_SNIPPET" sh /tmp/candidate.AppImage \
+             </dev/null 2>&1 >&3 3>&- | { head -c 4096 >"$errf"; cat >/dev/null; }; } 3>&1 | head -c 4096) || rc=$?
   # Keep a short, printable excerpt of any error to explain a failed lookup.
   R_ERR=$(head -c 300 -- "$errf" | LC_ALL=C tr -c '[:print:]' ' ' | tr -s ' ')
   rm -f -- "$errf"
@@ -1416,7 +1530,7 @@ identify_dropped() {
 identify_installed() {
   local out file
   # shellcheck disable=SC2016
-  out=$(spawn_bwrap "${args[@]}" -- /bin/sh -c '
+  out=$(spawn_bwrap "${hargs[@]}" -- /bin/sh -c '
 ai=$(ls -t /opt/app/*.[Aa]pp[Ii]mage 2>/dev/null | head -n1)
 [ -n "$ai" ] || exit 0
 chmod u+x "$ai"
@@ -1440,17 +1554,65 @@ newest_installed() {   # newest regular *.AppImage in app/ (symlinks ignored: ap
   printf '%s' "$best"
 }
 
-# Run a command in the sandbox (the app or --shell). With NETWORK=isolated, bwrap
-# creates the network namespace; pasta attaches to it from outside (it never runs
-# inside the sandbox), and only after pasta succeeded does the command start: the
-# helper sends "ok" through a pipe that SBX_START reads inside the sandbox. No
-# "ok" (pasta failed, the helper died, ...) = the command never starts.
-# Starts pasta from inside the user namespace that owns the sandbox's network.
+# Run a command in the sandbox (the app or --shell). With NETWORK=internet or
+# isolated, bwrap creates the network namespace; pasta attaches to it from
+# outside (it never runs inside the sandbox), and only after pasta succeeded does
+# the command start: the helper sends "ok" through a pipe that SBX_START reads
+# inside the sandbox. No "ok" (pasta failed, the helper died, ...) = the command
+# never starts.
+#
+# NETWORK=internet: before pasta starts, a packet filter (nftables) is put into
+# the sandbox's network namespace, from outside: everything leaving the sandbox
+# for a private, link-local, multicast or reserved address, or for any network
+# this computer has an address in, is refused at once (the program gets "no
+# route to host", or "permission denied" for IPv6), except DNS to
+# DNS_FORWARD_ADDR. What's left is the public internet. (pasta gives the sandbox
+# this computer's own address; connecting to it reaches the sandbox itself.) Inside, nothing can change the filter: the sandbox's processes have
+# no rights over the network namespace (it belongs to the user namespace above
+# theirs). The addresses are read once, at launch.
+NET_FILTER_GEN='
+import ipaddress, json, sys
+dns = ipaddress.ip_address(sys.argv[1])
+nets = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "::/127", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001:db8::/32",
+    "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8")]
+for iface in json.load(sys.stdin):                 # the networks this computer is in (ip -j address)
+    if iface.get("ifname") == "lo":
+        continue
+    for a in iface.get("addr_info", []):
+        try:
+            nets.append(ipaddress.ip_network((a["local"], a["prefixlen"]), strict=False))
+        except (KeyError, ValueError, TypeError):
+            pass
+def elements(version):
+    return ", ".join(str(n) for n in ipaddress.collapse_addresses(n for n in nets if n.version == version))
+fam = "ip" if dns.version == 4 else "ip6"
+print(f"""table inet appimage_sandbox {{
+  chain out {{
+    type filter hook output priority filter; policy accept;
+    oifname "lo" accept
+    {fam} daddr {dns} udp dport 53 accept
+    {fam} daddr {dns} tcp dport 53 accept
+    icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} accept
+    ip daddr {{ {elements(4)} }} reject with icmpx type admin-prohibited
+    ip6 daddr {{ {elements(6)} }} reject with icmpx type admin-prohibited
+  }}
+}}""")
+'
+# Starts pasta from inside the user namespace that owns the sandbox's network
+# (with --nft NFT RULES: first loads the filter there).
 PASTA_LAUNCHER='
 import os, sys, fcntl
-pid, opts = sys.argv[1], sys.argv[2:]
+a = sys.argv[1:]
+pid, nft = a.pop(0), None
+if a[0] == "--nft":
+    nft, rules, a = a[1], a[2], a[3:]
+opts = a
 netns = f"/proc/{pid}/ns/net"
-CLONE_NEWUSER = 0x10000000
+CLONE_NEWUSER, CLONE_NEWNET = 0x10000000, 0x40000000
 def setns(fd, nstype):
     if hasattr(os, "setns"):                      # Python 3.12+
         return os.setns(fd, nstype)
@@ -1466,6 +1628,17 @@ try:
     os.close(owner)
 except (OSError, AttributeError) as e:
     sys.exit(f"could not join the namespace that owns the sandbox network: {e}")
+if nft:
+    child = os.fork()
+    if child == 0:
+        try:
+            setns(net, CLONE_NEWNET)
+            os.execv(nft, [nft, "-f", rules])
+        except (OSError, AttributeError) as e:
+            print(f"could not run nft in the sandbox network: {e}", file=sys.stderr)
+        os._exit(127)
+    if os.waitpid(child, 0)[1] != 0:
+        sys.exit("could not set up the sandbox network filter (nft failed; is nf_tables available?)")
 os.execvp("pasta", ["pasta", *opts, "--netns", netns])
 '
 # Runs as a process substitution: its stdout is the pipe to the sandbox. It is
@@ -1475,7 +1648,7 @@ net_helper() {   # net_helper DIR
   local d=$1 pid="" n=0 info=""
   trap - EXIT TERM INT HUP USR1
   set +e
-  exec 3>&1 >/dev/null </dev/null 6>&- 8>&- 9>&-
+  exec 3>&1 >/dev/null </dev/null 6>&- 7>&- 8>&- 9>&-
   while (( n < 300 )); do
     read -r -d '' info <"$d/info"
     if [[ $info =~ \"child-pid\":\ *([0-9]+) ]]; then pid=${BASH_REMATCH[1]}; break; fi
@@ -1489,7 +1662,9 @@ net_helper() {   # net_helper DIR
   # join it, and start pasta there for that network.
   # -t/-u none: nothing on your computer can connect in; -T/-U none and
   # --no-map-gw: nothing inside can reach your computer's localhost.
-  if ! "$PYTHON" -I -c "$PASTA_LAUNCHER" "$pid" \
+  local filter=()
+  if [[ -s $d/filter.nft ]]; then filter=(--nft "$NFT" "$d/filter.nft"); fi
+  if ! "$PYTHON" -I -c "$PASTA_LAUNCHER" "$pid" "${filter[@]}" \
          --config-net --quiet --no-map-gw -t none -u none -T none -U none \
          --dns-forward "$DNS_FORWARD_ADDR" >"$d/pasta.log" 2>&1 3>&-; then
     { echo "pasta couldn't set up the sandbox's network:"
@@ -1501,22 +1676,29 @@ net_helper() {   # net_helper DIR
   printf 'ok\n' >&3
 }
 run_in_sandbox() {   # run_in_sandbox CMD...   -> the command's exit status
-  local d rc=0 prev msg go="" start=("$PYTHON" -I -S -c "$SBX_START") opts=(--ignore-stop-signals)
+  local d rc=0 prev msg go="" start=("$PYTHON" -I -S -c "$SBX_START") opts=(--ignore-stop-signals) keep=3,5
   if [[ $MODE == run ]]; then opts+=(--setsid); fi
+  if [[ -n $LINGER_PID ]]; then keep+=,7; fi          # linger_watch's pipe
   d="$(mktemp -d "$WORK/sandbox.XXXXXX")"
   INFO_FILE=$d/info
   : >"$INFO_FILE"
-  if [[ $NETWORK == isolated ]]; then
+  if [[ $NETWORK == internet || $NETWORK == isolated ]]; then
     command -v pasta >/dev/null ||
       die "network isolation needs pasta: sudo apt install passt (or choose a shared network with --configure)"
+    if [[ $NETWORK == internet ]]; then
+      find_nft || die "NETWORK=internet needs nft: sudo apt install nftables (or choose another network with --configure)"
+      command -v ip >/dev/null || die "NETWORK=internet needs ip (package iproute2) to see this computer's own networks"
+      msg=$(ip -j address show 2>/dev/null | "$PYTHON" -I -S -c "$NET_FILTER_GEN" "$DNS_FORWARD_ADDR" 2>&1 >"$d/filter.nft") ||
+        die "couldn't prepare the network filter for NETWORK=internet: $(printf '%s' "$msg" | tail -n 1 | LC_ALL=C tr -c '[:print:]' ' ' | head -c 300)"
+    fi
     exec {go}< <(net_helper "$d")
     NET_HELPER_PID=$!
-    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --parent=$$ --keep=3,4,5 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
+    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --parent=$$ --keep="$keep",4 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
       -- "${start[@]}" --wait-network 4 -- "$@" 0<&0 3>"$INFO_FILE" 4<&"$go" 5<"$SECCOMP_BPF" &
     BWRAP_PID=$!
     exec {go}<&-
   else
-    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --parent=$$ --keep=3,5 "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
+    "$PYTHON" -I -S -c "$SPAWN" "${opts[@]}" --parent=$$ --keep="$keep" "$BWRAP" --seccomp 5 "${args[@]}" --info-fd 3 \
       -- "${start[@]}" -- "$@" 0<&0 3>"$INFO_FILE" 5<"$SECCOMP_BPF" &
     BWRAP_PID=$!
   fi
@@ -1698,7 +1880,7 @@ add_ssh_host() {   # add_ssh_host HOST
   fi
 
   printf '%s# <<< appimage-sandbox: %s\n\n' "$block" "$host" >"$tmpd/block"
-  out=$(spawn_bwrap "${args[@]}" --ro-bind "$tmpd" /run/add-ssh-host \
+  out=$(spawn_bwrap "${hargs[@]}" --ro-bind "$tmpd" /run/add-ssh-host \
           -- /bin/sh -c "$ADD_SSH_WRITER" sh "$host" </dev/null 2>/dev/null) ||
     { rm -rf -- "$tmpd"; die "couldn't write the ssh files inside the sandbox"; }
   rm -rf -- "$tmpd"
@@ -1882,7 +2064,21 @@ if [[ $MODE == shell ]]; then
   add_downloads
   # Commands you type here are the system's: home/.local/bin (app-writable)
   # comes last. (The app's own PATH, set in build_args, is unchanged.)
-  args+=(--setenv PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin")
+  args+=(--setenv PATH "$SYS_PATH:$HOME/.local/bin")
+  # The system's tools read their settings from $HOME, which the app can write,
+  # and some settings run commands. These make the common ones ignore them:
+  # python's user site-packages (.pth files run code), git's ~/.gitconfig
+  # (core.pager, core.fsmonitor, aliases ...; a repository's own .git/config
+  # still counts), less's lesskey file (it can set LESSOPEN, a command), vim's
+  # and neovim's vimrc and plugin folders, readline's ~/.inputrc (key macros).
+  # Shell history isn't saved: the app could read it.
+  # shellcheck disable=SC2016  # $VIM and $VIMRUNTIME are expanded by vim
+  args+=(--setenv PYTHONNOUSERSITE 1
+         --setenv GIT_CONFIG_GLOBAL /dev/null
+         --setenv LESSKEYIN /dev/null --setenv LESSKEY /dev/null --setenv LESSHISTFILE -
+         --setenv VIMINIT 'set nocompatible | set runtimepath=$VIM/vimfiles,$VIMRUNTIME,$VIM/vimfiles/after packpath=$VIM/vimfiles,$VIMRUNTIME'
+         --setenv INPUTRC /etc/inputrc
+         --setenv HISTFILE /dev/null)
   # --noprofile --norc: home/ is app-writable, so its dotfiles are never run.
   if [[ $# -eq 0 && -t 0 && -t 1 ]]; then
     if [[ -x /usr/bin/script ]]; then
@@ -1910,7 +2106,10 @@ if [[ $MODE == install ]]; then
 
   # Runs INSIDE the sandbox (the AppImage is never executed on the host) and
   # prints what it found on stdout. The host never reads files from home/, so a
-  # compromised app has nothing to swap under us.
+  # compromised app has nothing to swap under us. Only PNG icons come out: an
+  # SVG icon is turned into a PNG in here, with whichever converter the system
+  # has (rsvg-convert, ksvgtopng, ImageMagick), so no SVG the app chose is ever
+  # parsed outside the sandbox (by the menu, taskbar or file manager).
   # shellcheck disable=SC2016  # expanded inside the sandbox, not here
   extract='
 set -e
@@ -1927,6 +2126,16 @@ icon=$(find $r/usr/share/icons -type f -path "*/apps/*.png" 2>/dev/null | sort -
 [ -n "$icon" ] || icon=$(find $r -maxdepth 1 -type f -name "*.png" | head -n1)
 [ -n "$icon" ] || icon=$(find $r/usr/share/icons -type f -path "*/apps/*.svg" 2>/dev/null | head -n1)
 [ -n "$icon" ] || icon=$(find $r -maxdepth 1 -type f -name "*.svg" | head -n1)
+if [ -n "$icon" ] && [ "${icon##*.}" = svg ]; then
+  svg=$icon icon="" png=$w/icon-converted.png
+  if command -v rsvg-convert >/dev/null && rsvg-convert -w 256 -h 256 -a -o "$png" "$svg"; then icon=$png
+  elif command -v ksvgtopng6 >/dev/null && QT_QPA_PLATFORM=offscreen ksvgtopng6 256 256 "$w/$svg" "$png"; then icon=$png
+  elif command -v ksvgtopng >/dev/null && QT_QPA_PLATFORM=offscreen ksvgtopng 256 256 "$w/$svg" "$png"; then icon=$png
+  elif command -v magick >/dev/null && magick -background none -density 384 "$svg" -resize 256x256 "png:$png"; then icon=$png
+  elif command -v convert >/dev/null && convert -background none -density 384 "$svg" -resize 256x256 "png:$png"; then icon=$png
+  fi
+  [ -s "$png" ] || icon=""
+fi
 desk=$(find $r -maxdepth 1 -type f -name "*.desktop" | head -n1)
 if [ -n "$desk" ]; then
   key() { grep -m1 "^$1=" "$desk" | cut -d= -f2- || true; }
@@ -1940,7 +2149,7 @@ cd /; rm -rf "$w"
 '
   echo "Reading name and icon from the AppImage (inside the sandbox)..."
   # stdin and stderr: nothing from inside may reach (or read) the terminal.
-  out=$(spawn_bwrap "${args[@]}" -- /bin/bash --noprofile --norc -c "$extract" </dev/null 2>/dev/null | head -c 8000000) || true
+  out=$(spawn_bwrap "${hargs[@]}" -- /bin/bash --noprofile --norc -c "$extract" </dev/null 2>/dev/null | head -c 8000000) || true
   [[ -n $out ]] || echo "sandbox: couldn't read metadata from the AppImage; using defaults" >&2
 
   # Everything from the sandbox is untrusted data: whitelist characters, cap sizes.
@@ -1955,20 +2164,15 @@ cd /; rm -rf "$w"
   icon_rec=$(field ICON)
   icon_type=${icon_rec%% *}; icon_b64=${icon_rec#* }
   tmpicon="$(mktemp "$WORK/icon.XXXXXX")"
-  if [[ ($icon_type == png || $icon_type == svg) && -n $icon_b64 ]] &&
+  rm -f -- "$DIR/icon.svg"                    # older versions accepted SVG icons
+  if [[ $icon_type == png && -n $icon_b64 ]] &&
      printf '%s' "$icon_b64" | base64 -d >"$tmpicon" 2>/dev/null; then
-    size=$(stat -c %s -- "$tmpicon"); ok=0
-    if [[ $icon_type == png ]]; then
-      (( size <= 5000000 )) &&
-        [[ $(head -c 8 -- "$tmpicon" | od -An -tx1 | tr -d ' \n') == 89504e470d0a1a0a ]] && ok=1
-    else
-      (( size <= 1000000 )) && grep -qi '<svg' -- "$tmpicon" &&
-        ! grep -qiE '<script|<!entity|<foreignobject|(href|src)="(https?|file):' -- "$tmpicon" && ok=1
-    fi
-    if [[ $ok == 1 ]]; then
-      rm -f -- "$DIR/icon.png" "$DIR/icon.svg"
-      install -m 0644 -- "$tmpicon" "$DIR/icon.$icon_type"
-      icon_line="Icon=$DIR/icon.$icon_type"
+    size=$(stat -c %s -- "$tmpicon")
+    if (( size <= 5000000 )) &&
+       [[ $(head -c 8 -- "$tmpicon" | od -An -tx1 | tr -d ' \n') == 89504e470d0a1a0a ]]; then
+      rm -f -- "$DIR/icon.png"
+      install -m 0644 -- "$tmpicon" "$DIR/icon.png"
+      icon_line="Icon=$DIR/icon.png"
     fi
   fi
   rm -f -- "$tmpicon"
@@ -2022,9 +2226,14 @@ fi
 # exits; without this wait, bwrap would tear down the PID namespace and kill it.
 # "trap : TERM": when the sandbox is being stopped this shell must stay, so the
 # rest gets its chance to quit (a handler, unlike ignoring, isn't passed on to the app).
+# Its own commands come from the system's PATH (home/.local/bin is app-writable);
+# the app gets its usual PATH. fd 7 (never passed on to the app) tells the script
+# when the app has exited but left processes running (see linger_watch).
 # shellcheck disable=SC2016  # expanded inside the sandbox, not here
 inner='
 trap : TERM
+app_path=$PATH
+PATH='"$SYS_PATH"'; export PATH
 rm -rf "$TMPDIR" 2>/dev/null; mkdir -p "$TMPDIR"
 ai=$1; shift
 chmod u+x "$ai"
@@ -2037,7 +2246,7 @@ if [ ! -f "$dir/.complete" ]; then
     if [ -e "$old" ] && [ "$old" != "$dir" ]; then rm -rf "$old"; fi
   done
   tmp="$dir.partial"; rm -rf "$dir" "$tmp"; mkdir -p "$tmp"
-  if (cd "$tmp" && "$ai" --appimage-extract >/dev/null 2>&1) && [ -x "$tmp/squashfs-root/AppRun" ]; then
+  if (cd "$tmp" && "$ai" --appimage-extract >/dev/null 2>&1 7>&-) && [ -x "$tmp/squashfs-root/AppRun" ]; then
     mv "$tmp" "$dir" && touch "$dir/.complete"
   else
     echo "sandbox: unpacking failed; starting the AppImage directly instead" >&2
@@ -2048,9 +2257,9 @@ if [ -f "$dir/.complete" ]; then
   # what the AppImage runtime would normally set for AppRun
   APPDIR="$dir/squashfs-root"; ARGV0="$ai"; OWD="$PWD"
   export APPDIR ARGV0 OWD
-  "$APPDIR/AppRun" "$@"
+  PATH=$app_path "$APPDIR/AppRun" "$@" 7>&-
 else
-  "$ai" "$@"
+  PATH=$app_path "$ai" "$@" 7>&-
 fi
 rc=$?
 # Why the app ended (the sandbox may stay up for processes it left running).
@@ -2061,7 +2270,7 @@ else
 fi
 said=0
 while :; do
-  busy=0
+  busy=0 names=""
   for p in /proc/[0-9]*; do
     p=${p#/proc/}
     if [ "$p" = 1 ] || [ "$p" = "$$" ]; then continue; fi
@@ -2074,10 +2283,13 @@ while :; do
         kill "$p" 2>/dev/null; continue ;;
     esac
     busy=1
+    case " $names " in *" $c "*) ;; *) names="$names $c" ;; esac
   done
   [ "$busy" = 1 ] || break
   if [ "$said" = 0 ]; then
-    echo "sandbox: waiting for remaining sandboxed processes (updated app / background helper)..." >&2
+    echo "sandbox: the app has exited, but processes it started are still running in its sandbox:$names. Waiting for them (an updated version, or a background helper); --stop ends them." >&2
+    (trap "" PIPE; echo "linger$names" >&7) 2>/dev/null
+    exec 7>&-
     said=1
   fi
   sleep 2
@@ -2118,8 +2330,36 @@ else
 fi
 SAN_PID=$!           # on_exit lets the filter flush
 
+# When the app exits but processes it started keep running (an updated version,
+# a background helper, or something that shouldn't be there), the sandbox stays.
+# Started from the menu, you'd never know: so the launcher inside reports it on
+# fd 7 ("linger NAMES"), and this shows a notification with a Stop button.
+linger_watch() {
+  local line names act f np="" me
+  trap - EXIT INT HUP USR1
+  trap '[[ -z $np ]] || kill "$np" 2>/dev/null; exit 0' TERM
+  exec >/dev/null 2>&1 6>&- 8>&- 9>&-
+  IFS= read -r -n 300 line || exit 0
+  [[ $line == linger* ]] || exit 0
+  names=$(printable "${line#linger}" | head -c 150)
+  f=$(mktemp "$WORK/linger.XXXXXX") || exit 0
+  notify-send -a "$LABEL (sandboxed)" -A stop="Stop it" -- "$LABEL (sandboxed) is still running" \
+    "The app has closed, but processes it started are still running in its sandbox:$names" >"$f" </dev/null &
+  np=$!
+  wait "$np"; np=""
+  read -r act <"$f" || act=""
+  if [[ $act == stop ]]; then
+    me=$BASHPID
+    if [[ $(parent_of "$me" || true) == "$$" ]]; then kill -TERM "$$"; fi
+  fi
+}
+
 add_display
 add_downloads
+if [[ $ON_TTY == 0 ]] && command -v notify-send >/dev/null; then
+  exec 7> >(linger_watch)
+  LINGER_PID=$!
+fi
 APPIMAGE_IN="$APP_IN/$(basename "$APPIMAGE_FILE")"
 args+=(
   --setenv TMPDIR "$HOME/.cache/tmp"      # the app's own; emptied on every launch

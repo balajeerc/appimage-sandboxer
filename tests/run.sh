@@ -103,6 +103,16 @@ CA_PROBE="/usr/bin/python3 -I -c 'import ssl; print(\"CAS\", ssl.create_default_
 # Lists the fds of the shell running standin.cmd: "FD n target".
 # (An fd that is gone by the time it is looked at was the listing's own.)
 FD_PROBE='for f in /proc/$$/fd/*; do [ -e "$f" ] || continue; printf "FD %s " "${f##*/}"; readlink "$f"; done'
+# A sh snippet: the errno of io_uring_setup, userfaultfd, perf_event_open, and of
+# ioctl TIOCSTI and TCGETS on stdin (/dev/null: TCGETS gives ENOTTY, 25).
+SECCOMP_PROBE="/usr/bin/python3 -I -c 'import ctypes, os
+l = ctypes.CDLL(None, use_errno=True)
+nr = {\"x86_64\": (425, 323, 298, 16), \"aarch64\": (425, 282, 241, 29)}[os.uname().machine]
+def e(*a):
+    ctypes.set_errno(0); l.syscall(*a); return ctypes.get_errno()
+buf = ctypes.create_string_buffer(64)
+print(\"URING\", e(nr[0], 1, buf), \"UFFD\", e(nr[1], 0), \"PERF\", e(nr[2], buf, 0, -1, -1, 0),
+      \"TIOCSTI\", e(nr[3], 0, 0x5412, buf), \"TCGETS\", e(nr[3], 0, 0x5401, buf))'"
 SECRET=$S/secret.txt
 echo "top secret" >"$SECRET"
 check_fds() {   # check_fds OUT: only 0-2 (plus the shell's own script fd) may be open
@@ -125,7 +135,7 @@ t_first_run() {   # first-run questions, then launch
   local d a=()
   d=$(new_folder first); standin "$d/Standin-1.0.AppImage" --version 1.0
   [[ $BACKPORT == 1 ]] && a+=(y)
-  a+=("" "" n n n "" n n n)    # create, name, ssh-agent, audio, gpu, extra args, isolate=n, downloads=n, menu=n
+  a+=("" "" n n n "" 3 n n)    # create, name, ssh-agent, audio, gpu, extra args, network=3 (shared), downloads=n, menu=n
   answers "$S/ans" "${a[@]}"
   run_tty "$S/out" "$S/ans" -- --dir "$d" || { cat "$S/out"; fail "first run failed"; }
   assert_grep 'standin Standin version 1.0' "$S/out"
@@ -262,12 +272,14 @@ echo \"TMP \$TMPDIR\"
 echo \"PATH \$PATH\"
 echo \"PKI \$(ls /etc/pki 2>/dev/null | tr '\n' ' ')\"
 echo \"VARRUN \$(readlink /var/run) \$(test -d /var/run/user/\$(id -u) && echo dir-ok)\"
-$CA_PROBE"
+$CA_PROBE
+$SECCOMP_PROBE"
   : >"$S/empty"
   run_tty "$S/out" "$S/empty" -- --dir "$d" 3<"$SECRET" 4<"$SECRET" 5<"$SECRET" 6<"$SECRET" \
     7<"$SECRET" 8<"$SECRET" 9<"$SECRET" 12<"$SECRET" 200<"$SECRET" || { cat "$S/out"; fail "launch"; }
   check_fds "$S/out"
   assert_grep '^keyctl EPERM' "$S/out" "keyctl works inside the sandbox"
+  assert_grep '^URING 38 UFFD 38 PERF 38 TIOCSTI 1 TCGETS 25$' "$S/out" "seccomp: io_uring/userfaultfd/perf_event_open/TIOCSTI not refused (or TCGETS broken)"
   assert_grep '^RUNDIR 700' "$S/out"
   assert_grep '^ETC .*passwd' "$S/out"; assert_grep '^ETC .*login.defs' "$S/out" "ETC_EXTRA not applied"
   assert_no_grep '^ETC .*(yum.repos.d|apt |dnf |fstab|environment )' "$S/out" "repo/secret config visible in /etc"
@@ -319,6 +331,22 @@ t_shell() {   # --shell -c and interactive; fds; keyctl; its own TMPDIR
   assert_no_grep PLANTED-LS "$S/out2" "the app's ls ran for 'ls' in --shell"
   assert_grep '^ONLY-IN-HOME$' "$S/out2"
   assert_grep "^PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin\$" "$S/out2"
+  # the system's tools ignore settings the app planted in home/: python's user
+  # site-packages (.pth files run code), ~/.gitconfig; no shell history is saved
+  local pyver; pyver=$(/usr/bin/python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+  mkdir -p "$d/home/.local/lib/python$pyver/site-packages"
+  echo 'import os; open(os.path.expanduser("~/PTH-RAN"), "w")' >"$d/home/.local/lib/python$pyver/site-packages/planted.pth"
+  printf '[user]\n\tname = PLANTED-NAME\n' >"$d/home/.gitconfig"
+  "$SCRIPT" --dir "$d" --shell -c '/usr/bin/python3 -c pass; echo "GITNAME=$(git config user.name 2>/dev/null)"; echo "HIST=$HISTFILE"' \
+    </dev/null >"$S/out2" 2>&1 || { cat "$S/out2"; fail "--shell -c with planted settings"; }
+  [[ ! -e $d/home/PTH-RAN ]] || fail "a planted .pth file ran in --shell"
+  if command -v git >/dev/null; then assert_grep '^GITNAME=$' "$S/out2" "--shell's git read the app's ~/.gitconfig"; fi
+  assert_grep '^HIST=/dev/null$' "$S/out2"
+  # the same python in the app itself does read it (the check above isn't vacuous)
+  cmd_file "$d" '/usr/bin/python3 -c pass'
+  : >"$S/empty"; run_tty "$S/out2" "$S/empty" -- --dir "$d" || fail "launch with .pth"
+  [[ -e $d/home/PTH-RAN ]] || fail "control: the planted .pth didn't run in the app either"
+  rm -f "$d/home/standin.cmd" "$d/home/PTH-RAN" "$d/home/.gitconfig" "$d/home/.local/lib/python$pyver/site-packages/planted.pth"
   local n t
   while read -r _ n t; do
     [[ $t != "$SECRET" ]] || fail "secret fd $n in --shell"
@@ -348,19 +376,59 @@ t_identify_and_extractor() {   # S1/S4 in the identify and extractor sandboxes, 
   assert_grep 'app: +Probe EPERM fds 0\.1\.2\. \(id: Probe\)' "$S/out" "identify sandbox: keyring or fds"
   d=$(new_folder extractor); mkdir -p "$d/app"
   standin "$d/app/Probe-1.0.AppImage" --id Probe --name Probe --probe --icon
-  make_sandbox "$d" 'NAME=""' 'APP_ID=Probe'
-  # S3: a planted mkdir (home/.local/bin comes first in PATH) tries to reach the terminal
+  make_sandbox "$d" 'NAME=""' 'APP_ID=Probe' AUDIO=1 PIPEWIRE=1 SSH_AGENT=1 GPU=1
+  mksock "$XDG_RUNTIME_DIR/pulse/native"; mksock "$XDG_RUNTIME_DIR/pipewire-0"; mksock "$XDG_RUNTIME_DIR/ssh-agent.socket"
+  # S3: a planted mkdir tries to reach the terminal. The helper sandboxes use the
+  # system's PATH, so it must not even run.
   mkdir -p "$d/home/.local/bin"
-  printf '#!/bin/sh\nprintf "\\033[31mPWNED\\n" >&2\nread x\nexec /usr/bin/mkdir "$@"\n' >"$d/home/.local/bin/mkdir"
+  printf '#!/bin/sh\n: >"$HOME/PLANTED-RAN"\nprintf "\\033[31mPWNED\\n" >&2\nread x\nexec /usr/bin/mkdir "$@"\n' >"$d/home/.local/bin/mkdir"
   chmod 755 "$d/home/.local/bin/mkdir"
   answers "$S/ans" "typed-by-user"
   run_tty "$S/out" "$S/ans" -- --dir "$d" --install-desktop 3<"$SECRET" 12<"$SECRET" || { cat "$S/out"; fail "install"; }
   assert_no_esc "$S/out"
   assert_no_grep PWNED "$S/out"
+  [[ ! -e $d/home/PLANTED-RAN ]] || fail "a program from home/.local/bin ran in the extractor sandbox"
   f=$(entry_of "$d"); [[ -f $f ]] || fail "no desktop file"
   assert_grep '^Name=Probe EPERM fds 0\.1\.2\. \(sandboxed\)' "$f" "extractor sandbox: keyring or fds"
   assert_grep "^Icon=$d/icon.png" "$f"
   assert_grep "^X-AppImageSandbox-Dir=$d\$" "$f"
+  # the extractor sandbox got none of the app's extras, and the system's PATH
+  assert_grep '^PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$' "$d/home/.probe-env"
+  assert_no_grep 'pulse|pipewire|ssh-agent|native' "$d/home/.probe-env" "audio or ssh-agent socket in a helper sandbox"
+  assert_grep '^DRI no$' "$d/home/.probe-env" "GPU devices in a helper sandbox"
+  # ... while the app itself gets the PulseAudio and (PIPEWIRE=1) PipeWire sockets
+  cmd_file "$d" 'echo "RUN $(ls -A "$XDG_RUNTIME_DIR" | tr "\n" " ") $(ls -A "$XDG_RUNTIME_DIR/pulse")"'
+  : >"$S/empty"; run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch"; }
+  assert_grep '^RUN .*pipewire-0 .*ssh-agent.sock .*native$' "$S/out"
+  # AUDIO=1 alone: PulseAudio only, never the PipeWire socket
+  sed -i '/^PIPEWIRE=1$/d' "$d/sandbox.conf"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch 2"; }
+  assert_grep '^RUN .* native$' "$S/out"; assert_no_grep 'pipewire-0' "$S/out" "AUDIO=1 gave the PipeWire socket"
+  # no PulseAudio socket: told so
+  rm -f "$XDG_RUNTIME_DIR/pulse/native"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch 3"; }
+  assert_grep 'no PulseAudio socket' "$S/out"
+  rm -f "$XDG_RUNTIME_DIR/pipewire-0" "$XDG_RUNTIME_DIR/ssh-agent.socket"
+}
+
+t_svg_icon() {   # an SVG icon reaches the host only as a PNG made inside the sandbox
+  local d f conv=""
+  d=$(new_folder svgicon); mkdir -p "$d/app"
+  standin "$d/app/Svg-1.0.AppImage" --id Svg --name Svg --svg-icon
+  make_sandbox "$d" 'APP_ID=Svg'
+  printf '<svg/>' >"$d/icon.svg"                       # left by an older version
+  run_bg_plain "$S/out" --dir "$d" --install-desktop || { cat "$S/out"; fail "install"; }
+  f=$(entry_of "$d")
+  [[ ! -e $d/icon.svg ]] || fail "an old icon.svg was left"
+  for x in rsvg-convert ksvgtopng6 ksvgtopng magick convert; do [[ -x /usr/bin/$x ]] && { conv=$x; break; }; done
+  if [[ -n $conv ]]; then
+    assert_grep "^Icon=$d/icon.png\$" "$f" "SVG icon not converted (converter: $conv)"
+    [[ $(head -c 8 "$d/icon.png" | od -An -tx1 | tr -d ' \n') == 89504e470d0a1a0a ]] || fail "icon.png isn't a PNG"
+    note "SVG converted with $conv"
+  else
+    assert_grep '^Icon=application-x-executable$' "$f"
+    note "no SVG converter installed: generic icon"
+  fi
 }
 
 # entry_of DIR -> where the menu entry of DIR must be: named after the Wayland
@@ -614,6 +682,17 @@ t_leftover_process() {   # R5: a background process keeps the sandbox; --stop en
   : >"$S/empty"
   run_tty "$S/out" "$S/empty" -- --dir "$d" || fail "relaunch after --stop"
   assert_grep relaunched-ok "$S/out"
+  # started without a terminal: a notification says what is still running
+  assert_grep 'still running in its sandbox: sleep' "$TEST_NOTIFY_LOG" "no notification about the leftover process"
+  assert_grep 'still running in its sandbox: sleep' "$d/sandbox.log"
+  # ... and its "Stop it" button stops the sandbox
+  mkdir -p "$S/notify-stop"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$TEST_NOTIFY_LOG"\ncase "$*" in *"still running"*) sleep 1; echo stop ;; esac\n' >"$S/notify-stop/notify-send"
+  chmod 755 "$S/notify-stop/notify-send"
+  cmd_file "$d" 'sleep 1000 </dev/null >/dev/null 2>&1 &'
+  PATH="$S/notify-stop:$PATH" "$SCRIPT" --dir "$d" </dev/null >/dev/null 2>&1 & pid=$!; BG+=("$pid")
+  wait_for 25 sh -c "! kill -0 $pid 2>/dev/null" || fail "the notification's Stop didn't stop the sandbox"
+  assert_grep 'received SIGTERM' "$d/sandbox.log"
 }
 
 term_case() {   # term_case NAME GRACE CMD-SNIPPET -> starts the app, sets APID ADIR
@@ -842,7 +921,7 @@ t_clipboard_warning() {   # setup-time KWin version check (data control before K
   # first run, KDE session with KWin 6.6.7: warned
   d=$(new_folder clip-first); standin "$d/Standin-1.0.AppImage"
   [[ $BACKPORT == 1 ]] && a+=(y)
-  a+=("" "" n n n "" n n n)
+  a+=("" "" n n n "" 3 n n)
   answers "$S/ans" "${a[@]}"
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" ||
     { cat "$S/out"; fail "first run"; }
@@ -894,15 +973,11 @@ t_add_ssh_host() {   # with a scratch ssh config, key, known_hosts and agent onl
   agent_pid=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\).*/\1/p' "$S/agent.env"); BG+=("$agent_pid")
   SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket ssh-add -q "$k" 2>/dev/null || fail "ssh-add"
   : >"$TEST_SSH_LOG"
-  # the writer runs cp from a PATH starting with home/.local/bin: a planted cp reports what it got
-  # (it lists its fds from a subshell: dash keeps copies of stdout/stderr while
-  # it runs a redirected command itself, and those would show up)
+  # the writer uses the system's PATH: a cp planted in home/.local/bin never runs.
+  # (Its fds and display: it is started like the extractor sandbox, whose fds and
+  # environment t_identify_and_extractor checks.)
   mkdir -p "$d/home/.local/bin"
-  printf '#!/bin/sh
-(ls -l /proc/$$/fd) >"$HOME/writer-fds"; echo "WL=${WAYLAND_DISPLAY:-none}" >>"$HOME/writer-fds"
-exec /usr/bin/cp "$@"
-' \
-    >"$d/home/.local/bin/cp"
+  printf '#!/bin/sh\n: >"$HOME/PLANTED-CP-RAN"\nexec /usr/bin/cp "$@"\n' >"$d/home/.local/bin/cp"
   chmod 755 "$d/home/.local/bin/cp"
   SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket run_bg_plain "$S/out" --dir "$d" --add-ssh-host testhost \
     3<"$SECRET" 7<"$SECRET" 12<"$SECRET" 200<"$SECRET" ||
@@ -912,12 +987,7 @@ exec /usr/bin/cp "$@"
   assert_grep '^  identityfile ~/.ssh/id_test.pub$' "$d/home/.ssh/config"
   assert_grep '^\[192.0.2.10\]:2222 ssh-ed25519 ' "$d/home/.ssh/known_hosts.d/testhost"
   [[ ! -e $d/home/.ssh/id_test ]] || fail "private key copied"
-  assert_grep '^WL=none$' "$d/home/writer-fds" "the writer sandbox got a display"
-  assert_no_grep "$SECRET" "$d/home/writer-fds" "secret fd in the writer sandbox"
-  local bad
-  bad=$(awk '{ for (i = 2; i < NF; i++) if ($i == "->") print $(i - 1), $(i + 1) }' "$d/home/writer-fds" |
-        grep -vE '^[012] |/\.local/bin/cp$' || true)
-  [[ -z $bad ]] || { cat "$d/home/writer-fds"; fail "unexpected fd in the writer sandbox: $bad"; }
+  [[ ! -e $d/home/PLANTED-CP-RAN ]] || fail "the ssh writer ran a cp planted in home/.local/bin"
   assert_no_grep "doesn't have the key" "$S/out"
   if grep -rqF "$REAL_HOME/.ssh" "$S/out" "$d/home/.ssh"; then fail "the real ~/.ssh was used"; fi
   [[ -s $TEST_SSH_LOG ]] || fail "ssh wasn't run through the test wrapper (which forces the scratch -F)"
@@ -961,15 +1031,17 @@ t_helper_time_limit() {   # N2: a hanging AppImage can't hang launches (3 s limi
   assert_grep "couldn't read metadata" "$S/out"
   assert_grep '^APP_ID=file:standin$' "$d/sandbox.conf"    # identify_installed gave up: file name
   [[ -f $(entry_of "$d") ]] || fail "no menu entry"
-  # the ssh writer: a planted mkdir (home/.local/bin is first in its PATH) hangs it
+  wait_for 5 sh -c '! pgrep -f "(^|/)sleep 987\$" >/dev/null' || fail "a timed-out helper sandbox is still running"
+  # the ssh writer: a mkdir planted in home/.local/bin could hang it, if it ran.
+  # The writer uses the system's PATH, so it doesn't.
   printf 'Host hanghost\n  HostName 192.0.2.20\nUserKnownHostsFile %s/known_hosts\nGlobalKnownHostsFile /dev/null\n' "$S" >"$S/ssh_config-hang"
   mkdir -p "$d/home/.local/bin"
   printf '#!/bin/sh\nexec sleep 987\n' >"$d/home/.local/bin/mkdir"; chmod 755 "$d/home/.local/bin/mkdir"
   t0=$SECONDS
-  TEST_SSH_CONFIG=$S/ssh_config-hang run_bg_plain "$S/out" --dir "$d" --add-ssh-host hanghost && fail "--add-ssh-host succeeded"
+  TEST_SSH_CONFIG=$S/ssh_config-hang run_bg_plain "$S/out" --dir "$d" --add-ssh-host hanghost ||
+    { cat "$S/out"; fail "--add-ssh-host with a planted mkdir"; }
   (( SECONDS - t0 < 20 )) || fail "--add-ssh-host took $((SECONDS - t0))s"
-  assert_grep "couldn't write the ssh files" "$S/out"
-  wait_for 5 sh -c '! pgrep -f "(^|/)sleep 987\$" >/dev/null' || fail "a timed-out helper sandbox is still running"
+  ! pgrep -f "(^|/)sleep 987\$" >/dev/null || fail "the planted mkdir ran in the ssh writer"
 }
 
 t_update_future_dated() {   # N3: a dropped update beats a file in app/ dated in the future
@@ -1030,15 +1102,72 @@ t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as i
   : >"$S/empty"
   TEST_PASTA_MARK=$S/pasta-typo-called PATH="$S/pasta-typo:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" ||
     { cat "$S/out"; fail "launch"; }
-  assert_grep "NETWORK='Shared' in sandbox.conf is neither isolated nor shared; using isolated" "$S/out"
+  assert_grep "NETWORK='Shared' in sandbox.conf is not one of internet, isolated, shared, none; using isolated" "$S/out"
   [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started: the network isn't isolated"
   assert_grep '^IFACES 0$' "$S/out"
   # "unset NETWORK" in sandbox.conf: the same message, not a bash error (MR-F-003)
   echo 'unset NETWORK' >>"$d/sandbox.conf"; rm -f "$S/pasta-typo-called"
   TEST_PASTA_MARK=$S/pasta-typo-called PATH="$S/pasta-typo:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" ||
     { cat "$S/out"; fail "launch with NETWORK unset"; }
-  assert_grep "NETWORK='' in sandbox.conf is neither isolated nor shared; using isolated" "$S/out"
+  assert_grep "NETWORK='' in sandbox.conf is not one of internet, isolated, shared, none; using isolated" "$S/out"
   [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started (NETWORK unset)"
+}
+
+t_network_none() {   # NETWORK=none: no pasta, no interface but lo
+  local d; d=$(new_folder netnone); make_sandbox "$d" NETWORK=none
+  cmd_file "$d" 'echo "IFACES $(grep -v "^ *lo:" /proc/net/dev | grep -c ":")"'
+  : >"$S/empty"
+  run_tty "$S/out" "$S/empty" -- --dir "$d" || { cat "$S/out"; fail "launch"; }   # the default fake pasta fails if called
+  assert_grep '^IFACES 0$' "$S/out"
+}
+
+t_network_internet() {   # NETWORK=internet: private/VPN/this computer's networks refused, filter fixed
+  [[ -n $REAL_PASTA ]] || skip "no pasta binary available"
+  command -v nft >/dev/null || [[ -x /usr/sbin/nft ]] || skip "no nft (package nftables)"
+  local d; d=$(new_folder netinet); make_sandbox "$d" NETWORK=internet
+  cmd_file "$d" ': >"$HOME/started"; /usr/bin/python3 -I -c "import socket, sys
+for a in sys.argv[1:]:
+    s = socket.socket(socket.AF_INET6 if \":\" in a else socket.AF_INET); s.settimeout(2)
+    try:
+        s.connect((a, 9)); r = \"connected\"
+    except OSError as e:
+        r = \"errno%s\" % (e.errno,)
+    print(\"CONNECT\", a, r)" 10.1.2.3 192.168.1.1 172.17.0.1 100.100.100.100 169.254.169.254 fd7a:115c:a1e0::1 1.1.1.1
+nft flush ruleset >/dev/null 2>&1 && echo NFT-FLUSHED; echo NFT-DONE'
+  mkdir -p "$S/realpasta"; ln -sf "$REAL_PASTA" "$S/realpasta/pasta"
+  PATH="$S/realpasta:$PATH" run_bg_plain "$S/out" --dir "$d"
+  cat -- "$d/sandbox.log" >>"$S/out" 2>/dev/null
+  if [[ ! -e $d/home/started ]]; then
+    assert_grep "pasta couldn't set up" "$S/out"
+    note "real pasta (or nft) failed here; the app did not start"
+    return 0
+  fi
+  local a
+  for a in 10.1.2.3 192.168.1.1 172.17.0.1 100.100.100.100 169.254.169.254; do
+    assert_grep "^CONNECT $a errno113\$" "$S/out" "$a not refused (EHOSTUNREACH) with NETWORK=internet"
+  done
+  # IPv6: refused by the filter, or (no IPv6 here) unreachable anyway
+  assert_no_grep '^CONNECT fd7a:115c:a1e0::1 connected' "$S/out" "a Tailscale IPv6 address was reachable"
+  assert_no_grep '^CONNECT 1\.1\.1\.1 errno113$' "$S/out" "a public address was refused"
+  assert_grep '^NFT-DONE' "$S/out"; assert_no_grep NFT-FLUSHED "$S/out" "the app could remove the filter"
+  # isolated: the same private address is not refused by a filter
+  sed -i 's/^NETWORK=internet$/NETWORK=isolated/' "$d/sandbox.conf"; : >"$d/sandbox.log"
+  PATH="$S/realpasta:$PATH" run_bg_plain "$S/out" --dir "$d"; cat -- "$d/sandbox.log" >>"$S/out" 2>/dev/null
+  assert_no_grep '^CONNECT 10\.1\.2\.3 errno113$' "$S/out" "NETWORK=isolated refused a private address"
+  note "NETWORK=internet filter checked with real pasta"
+}
+
+t_resolv_per_sandbox() {   # a launch with another DNS_FORWARD_ADDR doesn't change a running sandbox's
+  local a b pid
+  a=$(new_folder dns-a); make_sandbox "$a" NETWORK=isolated DNS_FORWARD_ADDR=169.254.1.1
+  b=$(new_folder dns-b); make_sandbox "$b" NETWORK=isolated DNS_FORWARD_ADDR=169.254.7.7
+  fake_pasta "$S/pasta-dns" 'exit 0'
+  PATH="$S/pasta-dns:$PATH" "$SCRIPT" --dir "$a" --shell -c 'sleep 4; cat /etc/resolv.conf' </dev/null >"$S/out-a" 2>&1 & pid=$!; BG+=("$pid")
+  sleep 2
+  PATH="$S/pasta-dns:$PATH" "$SCRIPT" --dir "$b" --shell -c 'cat /etc/resolv.conf' </dev/null >"$S/out-b" 2>&1 || { cat "$S/out-b"; fail "b"; }
+  wait "$pid" || { cat "$S/out-a"; fail "a"; }
+  assert_grep '^nameserver 169.254.1.1$' "$S/out-a" "a running sandbox's resolv.conf changed under it"
+  assert_grep '^nameserver 169.254.7.7$' "$S/out-b"
 }
 
 t_downloads() {   # DOWNLOADS=1: your Downloads folder, read+write, for the app and --shell only
@@ -1151,7 +1280,8 @@ ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two
      uninstall uninstall_failure uninstall_desktop shared_localhost isolated_fail_closed isolated_real_pasta sanitize
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
-     network_typo downloads exit_logging menu_entry_name)
+     network_typo downloads exit_logging menu_entry_name svg_icon network_none network_internet
+     resolv_per_sandbox)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()
