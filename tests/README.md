@@ -108,7 +108,7 @@ checked on a real desktop:
   grep -ci data_control'` should print 0), and that copy and paste still work.
 - A real Electron app: start-up with Chromium's own sandbox under
   the seccomp filter, GPU, its daemon, its self-update, and a graceful stop.
-- Isolated networking with a working pasta: DNS, HTTPS, host 127.0.0.1 out of
+- The sandbox's own network with a working pasta: DNS, HTTPS, host 127.0.0.1 out of
   reach, the start gate with a real pasta. (The internet-only scenario checks
   that private and VPN addresses are refused at once and that the app can't
   remove the filter; it doesn't need the internet itself.) (Where `/dev/net/tun` can't be opened,

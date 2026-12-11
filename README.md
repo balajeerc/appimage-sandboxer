@@ -19,9 +19,9 @@ only inside the sandbox.
   that build). A `bwrap` in `/usr/local/bin` is preferred over the
   distribution's. On Ubuntu, bubblewrap needs an AppArmor profile that allows
   user namespaces.
-- **pasta** (package `passt`), even if you choose the shared network.
-- For the default network setting (internet only): **nft** (package
-  `nftables`) and `ip` (package `iproute2`).
+- **pasta** (package `passt`), whatever network setting you choose.
+- For the network settings "public internet only" (the default) and "specific
+  networks": **nft** (package `nftables`) and `ip` (package `iproute2`).
 - **python3** from your distribution (under `/usr`), and util-linux (`flock`,
   `script`).
 - An x86_64 or aarch64 computer.
@@ -56,8 +56,9 @@ in brackets:
    screen-sharing streams need `PIPEWIRE=1` (see below).
 4. **GPU acceleration**.
 5. **Extra arguments** passed to the app on every launch.
-6. **Network**: internet only (recommended), internet + local networks + VPNs,
-   shared, or none (see below).
+6. **Network**: no network connectivity, public internet only (recommended),
+   specific networks (you pick them from a list), or all networks (+localhost)
+   (see below).
 7. **Downloads folder**: share your own Downloads folder with the app, read
    and write, so its file dialogs can open files from it and save into it (see
    below). Off by default.
@@ -129,45 +130,60 @@ through the script.
 
 ## Network
 
-| Setting | The app can reach |
-|---|---|
-| `internet` (default) | the public internet only |
-| `isolated` | the internet, your local network, the private networks behind your VPNs, and your computer's own network addresses (not its `localhost`) |
-| `shared` | everything your computer can, including its `localhost` |
-| `none` | nothing |
+| Setup choice | `NETWORK=` | The app can reach |
+|---|---|---|
+| 1. No network connectivity | `none` | nothing |
+| 2. Public internet only (default) | `internet` | the public internet |
+| 3. Specific networks | `selected` | the public internet, plus the networks you pick (`NETWORK_ALLOW`) |
+| 4. All networks (+localhost) | `all` | everything your computer can, including its `localhost` |
 
-- **Internet only** (`internet`, the default): the app has its own network,
-  connected to the internet through pasta, plus a packet filter (nftables)
-  that refuses every private, link-local or reserved address and every network
-  your computer is in. So it can reach websites, APIs, its update server and
-  servers on the internet over ssh, but not your computer (not even services
-  listening on its LAN or VPN address), not your router, NAS or printers, and
-  not your VPNs' private networks: Tailscale (100.64.0.0/10,
-  fd7a:115c:a1e0::/48), WireGuard or corporate networks at private addresses.
-  The filter is set up from outside the sandbox and nothing inside can change
-  it. Its internet traffic takes your computer's normal route: with a
-  full-tunnel VPN such as Cloudflare WARP on, it goes through that VPN (WARP
-  refuses traffic that bypasses it). So services on public addresses that let
-  in whoever comes through your VPN, such as company apps behind Cloudflare
-  Access that trust your WARP device, stay reachable to the app. The list of
-  your computer's networks is read when the app starts.
-- **Internet + local networks + VPNs** (`isolated`): the same own network
-  without the filter. It can also reach devices on your local network, your
-  VPNs' private networks (for example other machines on your tailnet), and
-  services on your computer that listen on its network addresses (Docker or VM
-  bridges, its LAN or VPN address). It can't reach programs that listen only on
-  `localhost` (databases, development servers, local admin APIs ...). Use it
-  for an app that has to talk to your other devices.
-- **Shared**: your computer's network as it is. The app can reach everything on
-  `localhost`, and also your computer's "abstract" sockets, which can include
-  XWayland's X11 socket. Choose this only for an app that really needs to talk to
-  something running on your computer.
-- **None**: no network at all.
+- **Public internet only**: the app has its own network, connected to the
+  internet through pasta, plus a packet filter (nftables) that refuses every
+  private, link-local or reserved address and every network your computer is
+  in. So it can reach websites, APIs, its update server and servers on the
+  internet over ssh, but not your computer (not even services listening on its
+  LAN or VPN address), not your router, NAS or printers, and not your VPNs'
+  private networks: Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48), WireGuard
+  or corporate networks at private addresses. The filter is set up from outside
+  the sandbox and nothing inside can change it. Its internet traffic takes your
+  computer's normal route: with a full-tunnel VPN such as Cloudflare WARP on, it
+  goes through that VPN (WARP refuses traffic that bypasses it). So services on
+  public addresses that let in whoever comes through your VPN, such as company
+  apps behind Cloudflare Access that trust your WARP device, stay reachable to
+  the app.
+- **Specific networks**: the same, plus what your computer reaches through the
+  network interfaces you pick. Setup lists them with a hint of what each
+  probably is:
 
-In all but shared, nothing can connect in to the app. If the network can't be
-set up, the app doesn't start. Change it with `--configure`. A `NETWORK=` value
-in `sandbox.conf` other than these four (a typo) is reported and treated as
-isolated.
+  ```
+     1) wlp2s0          Wi-Fi: its local network                 192.168.29.0/24 ...
+     2) virbr0          libvirt virtual machines                 192.168.122.0/24
+     3) tailscale0      Tailscale VPN: your tailnet's machines   100.114.57.45/32 ...
+     4) CloudflareWARP  Cloudflare WARP / One: what it routes    100.96.0.1/32 ...
+  ```
+
+  Picking `tailscale0` lets the app reach your tailnet's machines; picking your
+  Wi-Fi lets it reach devices on that local network (and your router). Still
+  never this computer's `localhost`. The choice is saved by interface name, e.g.
+  `NETWORK_ALLOW=( wlp2s0 tailscale0 )`. What each interface leads to (its
+  subnets and routes, such as your tailnet's peers) is read when the app starts:
+  a network joined later, or a tailnet machine added later, is reachable after
+  the next start.
+- **All networks (+localhost)**: your computer's network as it is. The app can
+  reach everything on `localhost`, and also your computer's "abstract" sockets,
+  which can include XWayland's X11 socket. Choose this only for an app that
+  really needs to talk to something running on your computer.
+- **No network connectivity**: no network at all.
+
+In all but "all networks", nothing can connect in to the app. If the network
+can't be set up, the app doesn't start. Change it with `--configure`.
+
+Older names still work in `sandbox.conf`: `shared` means `all`; `isolated` (an
+own network that reaches the internet, your local networks, VPNs and your
+computer's network addresses, without a filter) keeps working until you run
+`--configure`, which offers "specific networks" with every interface picked. A
+`NETWORK=` value that is none of these (a typo) is reported and treated as
+`internet`.
 
 ## Downloads folder
 
@@ -239,7 +255,8 @@ CATEGORIES="Development;"  app menu categories
   started are still running in its sandbox (the notification names them). That
   is normal for a self-update (the new version is starting) or a background
   helper. "Stop it" in the notification, or `--stop`, ends them.
-- **"could not set up the sandbox network filter"** (internet only): nft
+- **"could not set up the sandbox network filter"** (public internet only, or
+  specific networks): nft
   couldn't load its rules into the sandbox's network. Check that `nft` is
   installed and that the kernel has nf_tables (`sudo modprobe nf_tables`), or
   choose another network with `--configure`.

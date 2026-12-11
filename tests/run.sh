@@ -135,11 +135,12 @@ t_first_run() {   # first-run questions, then launch
   local d a=()
   d=$(new_folder first); standin "$d/Standin-1.0.AppImage" --version 1.0
   [[ $BACKPORT == 1 ]] && a+=(y)
-  a+=("" "" n n n "" 3 n n)    # create, name, ssh-agent, audio, gpu, extra args, network=3 (shared), downloads=n, menu=n
+  a+=("" "" n n n "" 4 n n)    # create, name, ssh-agent, audio, gpu, extra args, network=4 (all), downloads=n, menu=n
   answers "$S/ans" "${a[@]}"
   run_tty "$S/out" "$S/ans" -- --dir "$d" || { cat "$S/out"; fail "first run failed"; }
   assert_grep 'standin Standin version 1.0' "$S/out"
-  assert_grep '^NETWORK=shared' "$d/sandbox.conf"
+  assert_grep '^NETWORK=all$' "$d/sandbox.conf"
+  assert_grep '^NETWORK_ALLOW=\( \)$' "$d/sandbox.conf"
   assert_grep '^DOWNLOADS=0$' "$d/sandbox.conf"
   [[ -f $d/app/Standin-1.0.AppImage && ! -e $d/Standin-1.0.AppImage ]] || fail "AppImage not moved into app/"
 }
@@ -921,7 +922,7 @@ t_clipboard_warning() {   # setup-time KWin version check (data control before K
   # first run, KDE session with KWin 6.6.7: warned
   d=$(new_folder clip-first); standin "$d/Standin-1.0.AppImage"
   [[ $BACKPORT == 1 ]] && a+=(y)
-  a+=("" "" n n n "" 3 n n)
+  a+=("" "" n n n "" 4 n n)
   answers "$S/ans" "${a[@]}"
   XDG_CURRENT_DESKTOP=KDE PATH="$S/kwin-old:$PATH" run_tty "$S/out" "$S/ans" -- --dir "$d" ||
     { cat "$S/out"; fail "first run"; }
@@ -1094,7 +1095,7 @@ t_update_future_dated() {   # N3: a dropped update beats a file in app/ dated in
   assert_grep 'standin Standin version 5.0 ' "$S/out"
 }
 
-t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as isolated
+t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as internet
   local d; d=$(new_folder nettypo); make_sandbox "$d" NETWORK=Shared
   cmd_file "$d" 'echo "IFACES $(grep -v "^ *lo:" /proc/net/dev | grep -c ":")"'
   fake_pasta "$S/pasta-typo" ': >"$TEST_PASTA_MARK"; exit 0'
@@ -1102,14 +1103,14 @@ t_network_typo() {   # N5: an unknown NETWORK value is reported and treated as i
   : >"$S/empty"
   TEST_PASTA_MARK=$S/pasta-typo-called PATH="$S/pasta-typo:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" ||
     { cat "$S/out"; fail "launch"; }
-  assert_grep "NETWORK='Shared' in sandbox.conf is not one of internet, isolated, shared, none; using isolated" "$S/out"
-  [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started: the network isn't isolated"
+  assert_grep "NETWORK='Shared' in sandbox.conf is not one of none, internet, selected, all; using internet" "$S/out"
+  [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started: the network isn't the sandbox's own"
   assert_grep '^IFACES 0$' "$S/out"
   # "unset NETWORK" in sandbox.conf: the same message, not a bash error (MR-F-003)
   echo 'unset NETWORK' >>"$d/sandbox.conf"; rm -f "$S/pasta-typo-called"
   TEST_PASTA_MARK=$S/pasta-typo-called PATH="$S/pasta-typo:$PATH" run_tty "$S/out" "$S/empty" -- --dir "$d" ||
     { cat "$S/out"; fail "launch with NETWORK unset"; }
-  assert_grep "NETWORK='' in sandbox.conf is not one of internet, isolated, shared, none; using isolated" "$S/out"
+  assert_grep "NETWORK='' in sandbox.conf is not one of none, internet, selected, all; using internet" "$S/out"
   [[ -e $S/pasta-typo-called ]] || fail "pasta wasn't started (NETWORK unset)"
 }
 
@@ -1150,11 +1151,53 @@ nft flush ruleset >/dev/null 2>&1 && echo NFT-FLUSHED; echo NFT-DONE'
   assert_no_grep '^CONNECT fd7a:115c:a1e0::1 connected' "$S/out" "a Tailscale IPv6 address was reachable"
   assert_no_grep '^CONNECT 1\.1\.1\.1 errno113$' "$S/out" "a public address was refused"
   assert_grep '^NFT-DONE' "$S/out"; assert_no_grep NFT-FLUSHED "$S/out" "the app could remove the filter"
-  # isolated: the same private address is not refused by a filter
+  # selected, with the interface of the default route: its gateway is reachable
+  # (not refused), other private addresses still are; garbage in NETWORK_ALLOW is ignored
+  local gw dev
+  read -r gw dev < <(ip -j route show default | /usr/bin/python3 -I -c 'import json, sys
+r = [x for x in json.load(sys.stdin) if "gateway" in x and "dev" in x]
+print(r[0]["gateway"], r[0]["dev"]) if r else print("", "")')
+  if [[ -n $gw ]] && /usr/bin/python3 -I -c 'import ipaddress, sys; sys.exit(not ipaddress.ip_address(sys.argv[1]).is_private)' "$gw"; then
+    sed -i "s/^NETWORK=internet\$/NETWORK=selected/" "$d/sandbox.conf"
+    printf 'NETWORK_ALLOW=( %s "bad;name" )\n' "$dev" >>"$d/sandbox.conf"
+    cmd_file "$d" '/usr/bin/python3 -I -c "import socket, sys
+for a in sys.argv[1:]:
+    s = socket.socket(); s.settimeout(2)
+    try:
+        s.connect((a, 9)); r = \"connected\"
+    except OSError as e:
+        r = \"errno%s\" % (e.errno,)
+    print(\"CONNECT\", a, r)" '"$gw"' 10.1.2.3'
+    : >"$d/sandbox.log"
+    PATH="$S/realpasta:$PATH" run_bg_plain "$S/out" --dir "$d"; cat -- "$d/sandbox.log" >>"$S/out" 2>/dev/null
+    assert_grep "ignoring 'bad.name' in NETWORK_ALLOW" "$S/out"
+    assert_no_grep "^CONNECT $gw errno113\$" "$S/out" "NETWORK=selected ($dev) refused its gateway $gw"
+    assert_grep '^CONNECT 10\.1\.2\.3 errno113$' "$S/out" "NETWORK=selected let another private address through"
+    note "NETWORK=selected checked with $dev (gateway $gw)"
+    sed -i '/^NETWORK_ALLOW=/d; s/^NETWORK=selected$/NETWORK=internet/' "$d/sandbox.conf"
+  else
+    note "no private default gateway: NETWORK=selected check not run"
+  fi
+  # isolated (older setting): the same private address is not refused by a filter
   sed -i 's/^NETWORK=internet$/NETWORK=isolated/' "$d/sandbox.conf"; : >"$d/sandbox.log"
   PATH="$S/realpasta:$PATH" run_bg_plain "$S/out" --dir "$d"; cat -- "$d/sandbox.log" >>"$S/out" 2>/dev/null
   assert_no_grep '^CONNECT 10\.1\.2\.3 errno113$' "$S/out" "NETWORK=isolated refused a private address"
   note "NETWORK=internet filter checked with real pasta"
+}
+
+t_network_setup() {   # question 6: the four choices; 3 asks which networks; old names still read
+  local d; d=$(new_folder netsetup); make_sandbox "$d"        # NETWORK=shared (old name)
+  answers "$S/ans" "" "" "" "" "" 3 "1 eth9 bad*" "eth9 wg0" "" n   # ... network=3, a bad list, then names, downloads, menu=n
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure"; }
+  assert_grep 'Network \[4\]' "$S/out" "NETWORK=shared not shown as 4 (all)"
+  assert_grep 'Networks of this computer' "$S/out"
+  assert_grep "'bad\?' is neither a number" "$S/out"
+  assert_grep '^NETWORK=selected$' "$d/sandbox.conf"
+  assert_grep '^NETWORK_ALLOW=\( eth9 wg0 \)$' "$d/sandbox.conf"
+  answers "$S/ans" "" "" "" "" "" 1 "" n
+  run_tty "$S/out" "$S/ans" -- --dir "$d" --configure || { cat "$S/out"; fail "--configure 2"; }
+  assert_grep 'Network \[3\]' "$S/out"
+  assert_grep '^NETWORK=none$' "$d/sandbox.conf"
 }
 
 t_resolv_per_sandbox() {   # a launch with another DNS_FORWARD_ADDR doesn't change a running sandbox's
@@ -1281,7 +1324,7 @@ ALL=(bpf_filter first_run second_launch update_older_mtime other_app_refused two
      locks_and_stop leftover_process graceful_stop signal_during_startup tmpdir conf_hand_edits single_log_line
      crypto_policies wayland_context clipboard_warning add_ssh_host helper_time_limit update_future_dated
      network_typo downloads exit_logging menu_entry_name svg_icon network_none network_internet
-     resolv_per_sandbox)
+     resolv_per_sandbox network_setup)
 if (( $# )); then TESTS=("$@"); else TESTS=("${ALL[@]}"); fi
 echo "bubblewrap: $BWRAP ($bver)  pasta: ${REAL_PASTA:-none}  scratch: $S"
 pass=0 failed=0 skipped=0 failed_names=()

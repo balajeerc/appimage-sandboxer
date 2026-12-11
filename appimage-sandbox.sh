@@ -63,13 +63,15 @@
 # refuse: KWin does from 6.8 (setup warns about older KWin). If the desktop
 # can't provide such a socket the script refuses to run, unless you put
 # WAYLAND_UNRESTRICTED=1 in sandbox.conf.
-# Network: "internet" (default) = its own network that reaches the internet
-# only: not this computer, not your local network, not your VPNs' private
-# networks (needs nft, package nftables); "isolated" = its own network that
-# also reaches your local network and VPNs, but not this computer's localhost
-# (127.0.0.1); "shared" = this computer's network as is; "none" = offline.
-# pasta (package passt) must be installed whatever the choice: the script
-# refuses to run without it.
+# Network (setup question 6, NETWORK= in sandbox.conf):
+#   none      no network connectivity
+#   internet  public internet only (default): not this computer, not your local
+#             network, not your VPNs' private networks
+#   selected  the public internet plus the networks you pick (NETWORK_ALLOW):
+#             e.g. your Wi-Fi's local network, or your Tailscale tailnet
+#   all       all networks, plus this computer's localhost: its network as is
+# internet and selected need nft (package nftables). pasta (package passt)
+# must be installed whatever the choice: the script refuses to run without it.
 # ssh-agent and audio are off unless you enable them during setup.
 # X11 is never offered (it lets any client read other windows' keystrokes).
 #
@@ -92,15 +94,17 @@ PIPEWIRE=0              # 1 = also the PipeWire socket itself (cameras, screen-s
                         #     streams, the whole audio graph)
 GPU=1                   # 1 = GPU acceleration (/dev/dri, NVIDIA devices)
 DOWNLOADS=0             # 1 = share your Downloads folder, read AND write (at /host/Downloads inside)
-NETWORK=internet        # internet = own network, public internet only (needs pasta and nft)
-                        # isolated = own network, also local network and VPNs (needs pasta)
-                        # shared = this computer's | none = no network
+NETWORK=internet        # none | internet (public internet only) | selected (also the
+                        # networks in NETWORK_ALLOW) | all (this computer's network, localhost too)
+                        # Older names: shared = all; isolated = own network, no filter
+NETWORK_ALLOW=()        # NETWORK=selected: names of this computer's network interfaces
+                        # (e.g. wlp2s0 tailscale0) whose networks the app may reach
 WAYLAND_UNRESTRICTED=0  # 1 = give the app the desktop's own Wayland socket (it may then use
                         #     privileged features, e.g. read the clipboard at any time)
 EXTRA_ARGS=()           # extra arguments always passed to the app
 MIN_BWRAP=0.12.0        # refuse older bubblewrap (CVE-2026-87766 is fixed in 0.12.0)
 BWRAP_ALLOW_BACKPORT=0  # 1 = accept an older version number IF the escape probe passes
-DNS_FORWARD_ADDR=169.254.1.1   # isolated network: DNS queries to this address go to your resolver
+DNS_FORWARD_ADDR=169.254.1.1   # own network: DNS queries to this address go to your resolver
 ETC_EXTRA=()            # more of /etc for this app, on top of ETC_ALLOW (see etc_args),
                         # e.g. ETC_EXTRA=( krb5.conf profile.d )
 STOP_GRACE=10           # seconds between "please quit" (TERM) and kill when stopping
@@ -119,7 +123,7 @@ fi
 readonly HELPER_LIMIT
 DEFAULT_STOP_GRACE=$STOP_GRACE
 # The keys write_conf manages; every other line of sandbox.conf is kept as written.
-MANAGED_KEYS=(APP_ID NAME SSH_AGENT AUDIO GPU NETWORK DOWNLOADS EXTRA_ARGS BWRAP_ALLOW_BACKPORT)
+MANAGED_KEYS=(APP_ID NAME SSH_AGENT AUDIO GPU NETWORK NETWORK_ALLOW DOWNLOADS EXTRA_ARGS BWRAP_ALLOW_BACKPORT)
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ME="$(basename "$SELF")"
@@ -393,10 +397,20 @@ if [[ -f $CONF ]]; then
 fi
 LABEL="${NAME:-$FOLDER_NAME}"
 case ${NETWORK:-} in
-  internet|isolated|shared|none) ;;
-  *) notify "NETWORK='$(printable "${NETWORK:-}")' in sandbox.conf is not one of internet, isolated, shared, none; using isolated"
-     NETWORK=isolated ;;
+  none|internet|selected|all|isolated) ;;
+  shared) NETWORK=all ;;                    # its older name
+  *) notify "NETWORK='$(printable "${NETWORK:-}")' in sandbox.conf is not one of none, internet, selected, all; using internet"
+     NETWORK=internet ;;
 esac
+# NETWORK_ALLOW: interface names only (they end up in the filter's rules).
+allow_ok=()
+for x in "${NETWORK_ALLOW[@]}"; do
+  if [[ $x =~ ^[A-Za-z0-9._@-]{1,15}$ ]]; then allow_ok+=("$x")
+  else notify "ignoring '$(printable "$x")' in NETWORK_ALLOW: not a network interface name"; fi
+done
+NETWORK_ALLOW=("${allow_ok[@]}")
+# Uses an own network connected by pasta (all but none and all).
+own_net() { [[ $NETWORK == internet || $NETWORK == selected || $NETWORK == isolated ]]; }
 if [[ ! $STOP_GRACE =~ ^[0-9]{1,3}$ ]]; then
   notify "STOP_GRACE='$(printable "$STOP_GRACE")' in sandbox.conf isn't a number of seconds (0-999); using $DEFAULT_STOP_GRACE"
   STOP_GRACE=$DEFAULT_STOP_GRACE
@@ -506,9 +520,10 @@ ask_yn() {   # ask_yn VAR "question"   (Enter keeps the current value of VAR)
 }
 
 conf_line() {   # conf_line KEY -> the sandbox.conf line for a managed key
-  if [[ $1 == EXTRA_ARGS ]]; then
-    printf 'EXTRA_ARGS=('
-    if (( ${#EXTRA_ARGS[@]} > 0 )); then printf ' %q' "${EXTRA_ARGS[@]}"; fi
+  if [[ $1 == EXTRA_ARGS || $1 == NETWORK_ALLOW ]]; then
+    local -n _arr=$1
+    printf '%s=(' "$1"
+    if (( ${#_arr[@]} > 0 )); then printf ' %q' "${_arr[@]}"; fi
     echo ' )'
   else
     printf '%s=%q\n' "$1" "${!1}"
@@ -563,6 +578,76 @@ write_conf() {
   mv -f -- "$tmp" "$CONF"
 }
 
+# What a network interface likely is, from its name (for the setup question).
+iface_hint() {
+  case $1 in
+    wl*)                      echo "Wi-Fi: its local network" ;;
+    en*|eth*)                 echo "wired: its local network" ;;
+    ww*)                      echo "mobile broadband" ;;
+    tailscale*)               echo "Tailscale VPN: your tailnet's machines" ;;
+    CloudflareWARP|warp*)     echo "Cloudflare WARP / One: what it routes" ;;
+    wg*)                      echo "WireGuard VPN" ;;
+    zt*)                      echo "ZeroTier VPN" ;;
+    tun*|tap*)                echo "VPN (OpenVPN or similar)" ;;
+    ppp*)                     echo "PPP link (dial-up, mobile or VPN)" ;;
+    docker*|br-*)             echo "Docker containers" ;;
+    podman*|cni*)             echo "Podman containers" ;;
+    virbr*)                   echo "libvirt virtual machines" ;;
+    lxdbr*|incusbr*)          echo "LXD / Incus containers" ;;
+    vboxnet*)                 echo "VirtualBox virtual machines" ;;
+    vmnet*)                   echo "VMware virtual machines" ;;
+    *)                        echo "network interface" ;;
+  esac
+}
+# This computer's network interfaces: "NAME<TAB>its networks" (not lo, not
+# container ends veth*).
+list_interfaces() {
+  ip -j address show 2>/dev/null | "$PYTHON" -I -S -c '
+import ipaddress, json, sys
+for i in json.load(sys.stdin):
+    name = i.get("ifname", "")
+    if name == "lo" or name.startswith("veth"):
+        continue
+    nets = []
+    for a in i.get("addr_info", []):
+        try:
+            n = ipaddress.ip_network((a["local"], a["prefixlen"]), strict=False)
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not n.is_link_local:
+            nets.append(str(n))
+    print(name + "\t" + (" ".join(dict.fromkeys(nets)) if nets else "(no address now)"))
+' || true
+}
+# Setup question 6, choice 3: which networks (NETWORK_ALLOW).
+ask_networks() {
+  local names=() nets=() words=() line i a w ok cur
+  while IFS=$'\t' read -r line a; do names+=("$line"); nets+=("$a"); done < <(list_interfaces)
+  echo
+  echo "   Networks of this computer (what the app can reach through each):"
+  for i in "${!names[@]}"; do
+    printf '     %d) %-15s %-40s %s\n' $((i + 1)) "${names[i]}" "$(iface_hint "${names[i]}")" "${nets[i]}"
+  done
+  echo "   What a VPN leads to is read from its routes each time the app starts."
+  if [[ $NETWORK == isolated ]]; then cur="${names[*]}"; else cur="${NETWORK_ALLOW[*]-}"; fi
+  while :; do
+    read -r -p "   Allow which? (numbers or names, separated by spaces) [${cur:-none}]: " a || a=""
+    [[ -n $a ]] || a=$cur
+    NETWORK_ALLOW=(); ok=1
+    read -r -a words <<<"$a"
+    for w in "${words[@]}"; do
+      if [[ $w =~ ^[0-9]+$ ]] && (( w >= 1 && w <= ${#names[@]} )); then NETWORK_ALLOW+=("${names[w - 1]}")
+      elif [[ $w =~ ^[A-Za-z0-9._@-]{1,15}$ && ! $w =~ ^[0-9]+$ ]]; then NETWORK_ALLOW+=("$w")
+      else echo "   '$(printable "$w")' is neither a number from the list nor an interface name."; ok=0; break
+      fi
+    done
+    (( ok )) && break
+  done
+  if (( ${#NETWORK_ALLOW[@]} == 0 )); then
+    echo "   None picked: the app gets the public internet only."
+  fi
+}
+
 run_setup() {   # $1 = suggested name
   local a cur suggested=${1:-}
   [[ -n $NAME ]] || NAME=${suggested:-$FOLDER_NAME}
@@ -598,7 +683,9 @@ run_setup() {   # $1 = suggested name
   cat <<'EOF'
 6. Network. What the app can reach:
 
-   1) Internet only (recommended)
+   1) No network connectivity
+
+   2) Public internet only (recommended)
       Websites, online services and APIs, its own updates, outgoing SSH to
       servers on the internet. Nothing else: not this computer (not even
       services that listen on its network addresses), not devices on your
@@ -606,47 +693,44 @@ run_setup() {   # $1 = suggested name
       behind your VPNs (Tailscale, WireGuard, corporate networks: anything at
       a private address). Its internet traffic takes this computer's normal
       route, so it goes through a full-tunnel VPN (such as Cloudflare WARP)
-      when one is on. Needs nft (package nftables).
+      when one is on.
 
-   2) Internet + local networks + VPNs ("isolated")
-      Also devices on your local network, the private networks behind your
-      VPNs, and services on this computer that listen on its network
-      addresses (Docker or VM bridges, its LAN or VPN address). Not programs
-      that listen only on "localhost" (127.0.0.1): databases, development
-      servers, Docker or Podman APIs, other apps' local control ports ...
-      Many of those accept anyone who can connect, with no password.
+   3) Specific networks
+      The public internet, plus the networks you pick next: for example your
+      Wi-Fi's local network, or the machines on your Tailscale tailnet. Still
+      not this computer's localhost (127.0.0.1).
 
-   3) Shared
-      This computer's network exactly as it is, like a normal program: also
-      everything on localhost, and this computer's "abstract" sockets (local
-      services that don't use a file). Where XWayland runs, that includes
-      its X11 socket, through which the app could read and type into other
-      X11 windows, such as a terminal - as good as running commands outside
-      the sandbox. A D-Bus bus listening on such a socket would let it start
-      programs outside the sandbox too. Only for an app that really needs to
-      talk to something running on this computer.
+   4) All networks (+localhost)
+      This computer's network exactly as it is, like a normal program: every
+      network, and everything on localhost - databases, development servers,
+      Docker or Podman APIs, other apps' local control ports (many accept
+      anyone who connects, with no password). Also this computer's "abstract"
+      sockets (local services that don't use a file). Where XWayland runs,
+      that includes its X11 socket, through which the app could read and type
+      into other X11 windows, such as a terminal - as good as running
+      commands outside the sandbox. A D-Bus bus listening on such a socket
+      would let it start programs outside the sandbox too. Only for an app
+      that really needs to talk to something running on this computer.
 
-   4) None
-      No network at all.
-
-   In 1, 2 and 4 nothing can connect in to the app, and ports it opens never
-   clash with ports in use outside it.
+   In 1, 2 and 3 nothing can connect in to the app, and ports it opens never
+   clash with ports in use outside it. 2 and 3 need nft (package nftables).
 
 EOF
   local cur n
   while :; do
-    case $NETWORK in internet) cur=1 ;; isolated) cur=2 ;; shared) cur=3 ;; *) cur=4 ;; esac
+    case $NETWORK in none) cur=1 ;; internet) cur=2 ;; selected|isolated) cur=3 ;; *) cur=4 ;; esac
     read -r -p "   Network [$cur]: " a || a=""
     case ${a:-$cur} in
-      1) n=internet ;; 2) n=isolated ;; 3) n=shared ;; 4) n=none ;;
+      1) n=none ;; 2) n=internet ;; 3) n=selected ;; 4) n=all ;;
       *) echo "   Please answer 1, 2, 3 or 4."; continue ;;
     esac
-    if [[ $n == internet ]] && ! find_nft; then
-      echo "   Internet only needs nft, which isn't installed (sudo apt install nftables)."
-      echo "   Install it and answer 1 again, or choose another."
-      NETWORK=isolated
+    if [[ ($n == internet || $n == selected) ]] && ! find_nft; then
+      echo "   That needs nft, which isn't installed (sudo apt install nftables)."
+      echo "   Install it and answer again, or choose 1 or 4."
+      NETWORK=none                          # what Enter picks now
       continue
     fi
+    if [[ $n == selected ]]; then ask_networks; fi
     NETWORK=$n
     break
   done
@@ -1351,12 +1435,12 @@ build_args() {
 
   # /etc/resolv.conf is often a symlink into /run (systemd-resolved, NetworkManager)
   rc_target="$(readlink -f /etc/resolv.conf || true)"
-  if [[ $NETWORK == shared ]]; then
+  if [[ $NETWORK == all ]]; then
     priv+=(--share-net --ro-bind-try /run/systemd/resolve /run/systemd/resolve)
     if [[ $rc_target == /run/* && -e $rc_target ]]; then
       priv+=(--ro-bind "$rc_target" "$rc_target")
     fi
-  elif [[ $NETWORK == internet || $NETWORK == isolated ]]; then
+  elif own_net; then
     # Own network namespace (pasta connects it to the internet when the app runs).
     # DNS goes to an address that pasta forwards to your normal resolver.
     # (Written atomically: running sandboxes keep the copy they started with,
@@ -1554,8 +1638,11 @@ newest_installed() {   # newest regular *.AppImage in app/ (symlinks ignored: ap
   printf '%s' "$best"
 }
 
-# Run a command in the sandbox (the app or --shell). With NETWORK=internet or
-# isolated, bwrap creates the network namespace; pasta attaches to it from
+ip_json() {   # ip_json ARGS... -> `ip -j ARGS` output, or [] if it printed nothing (e.g. no IPv6)
+  local o; o=$(ip -j "$@" 2>/dev/null); printf '%s' "${o:-[]}"
+}
+# Run a command in the sandbox (the app or --shell). With its own network
+# (internet, selected; also the older isolated), bwrap creates the network namespace; pasta attaches to it from
 # outside (it never runs inside the sandbox), and only after pasta succeeded does
 # the command start: the helper sends "ok" through a pipe that SBX_START reads
 # inside the sandbox. No "ok" (pasta failed, the helper died, ...) = the command
@@ -1573,22 +1660,44 @@ newest_installed() {   # newest regular *.AppImage in app/ (symlinks ignored: ap
 NET_FILTER_GEN='
 import ipaddress, json, sys
 dns = ipaddress.ip_address(sys.argv[1])
+allow_if = set(sys.argv[2:])                      # NETWORK=selected: NETWORK_ALLOW
+data = json.load(sys.stdin)                       # {"addr": ip -j address, "route"/"route6": ip -j route}
 nets = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
     "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
     "::/127", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001:db8::/32",
     "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8")]
-for iface in json.load(sys.stdin):                 # the networks this computer is in (ip -j address)
+allowed = []
+for iface in data["addr"]:                         # the networks this computer is in
     if iface.get("ifname") == "lo":
         continue
     for a in iface.get("addr_info", []):
         try:
-            nets.append(ipaddress.ip_network((a["local"], a["prefixlen"]), strict=False))
+            n = ipaddress.ip_network((a["local"], a["prefixlen"]), strict=False)
         except (KeyError, ValueError, TypeError):
-            pass
-def elements(version):
-    return ", ".join(str(n) for n in ipaddress.collapse_addresses(n for n in nets if n.version == version))
+            continue
+        nets.append(n)
+        if iface.get("ifname") in allow_if:
+            allowed.append(n)
+for r in data.get("route", []) + data.get("route6", []):   # what is reached through an allowed interface
+    if r.get("dev") not in allow_if or r.get("type", "unicast") not in ("unicast", "local"):
+        continue
+    try:
+        allowed.append(ipaddress.ip_network(r["dst"], strict=False))
+    except (KeyError, ValueError):
+        pass
+never = [ipaddress.ip_network(n) for n in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3",
+                                           "::/127", "fe80::/10", "ff00::/8")]
+allowed = [n for n in allowed if not any(n.overlaps(x) for x in never)]   # (and "default" never parses)
+def elements(version, which=None):
+    pool = nets if which is None else which
+    return ", ".join(str(n) for n in ipaddress.collapse_addresses(n for n in pool if n.version == version))
+def accept(version):
+    mine = [n for n in allowed if n.version == version]
+    if not mine:
+        return ""
+    return ("ip" if version == 4 else "ip6") + " daddr { " + elements(version, mine) + " } accept"
 fam = "ip" if dns.version == 4 else "ip6"
 print(f"""table inet appimage_sandbox {{
   chain out {{
@@ -1597,6 +1706,8 @@ print(f"""table inet appimage_sandbox {{
     {fam} daddr {dns} udp dport 53 accept
     {fam} daddr {dns} tcp dport 53 accept
     icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} accept
+    {accept(4)}
+    {accept(6)}
     ip daddr {{ {elements(4)} }} reject with icmpx type admin-prohibited
     ip6 daddr {{ {elements(6)} }} reject with icmpx type admin-prohibited
   }}
@@ -1682,14 +1793,18 @@ run_in_sandbox() {   # run_in_sandbox CMD...   -> the command's exit status
   d="$(mktemp -d "$WORK/sandbox.XXXXXX")"
   INFO_FILE=$d/info
   : >"$INFO_FILE"
-  if [[ $NETWORK == internet || $NETWORK == isolated ]]; then
+  if own_net; then
     command -v pasta >/dev/null ||
-      die "network isolation needs pasta: sudo apt install passt (or choose a shared network with --configure)"
-    if [[ $NETWORK == internet ]]; then
-      find_nft || die "NETWORK=internet needs nft: sudo apt install nftables (or choose another network with --configure)"
-      command -v ip >/dev/null || die "NETWORK=internet needs ip (package iproute2) to see this computer's own networks"
-      msg=$(ip -j address show 2>/dev/null | "$PYTHON" -I -S -c "$NET_FILTER_GEN" "$DNS_FORWARD_ADDR" 2>&1 >"$d/filter.nft") ||
-        die "couldn't prepare the network filter for NETWORK=internet: $(printf '%s' "$msg" | tail -n 1 | LC_ALL=C tr -c '[:print:]' ' ' | head -c 300)"
+      die "the sandbox's own network needs pasta: sudo apt install passt (or choose another network with --configure)"
+    if [[ $NETWORK != isolated ]]; then
+      find_nft || die "NETWORK=$NETWORK needs nft: sudo apt install nftables (or choose another network with --configure)"
+      command -v ip >/dev/null || die "NETWORK=$NETWORK needs ip (package iproute2) to see this computer's own networks"
+      local allow=()
+      if [[ $NETWORK == selected ]]; then allow=("${NETWORK_ALLOW[@]}"); fi
+      msg=$( { printf '{"addr": '; ip_json address show; printf ', "route": '; ip_json route show table all
+               printf ', "route6": '; ip_json -6 route show table all; printf '}'; } |
+             "$PYTHON" -I -S -c "$NET_FILTER_GEN" "$DNS_FORWARD_ADDR" "${allow[@]}" 2>&1 >"$d/filter.nft") ||
+        die "couldn't prepare the network filter for NETWORK=$NETWORK: $(printf '%s' "$msg" | tail -n 1 | LC_ALL=C tr -c '[:print:]' ' ' | head -c 300)"
     fi
     exec {go}< <(net_helper "$d")
     NET_HELPER_PID=$!
@@ -1713,7 +1828,7 @@ run_in_sandbox() {   # run_in_sandbox CMD...   -> the command's exit status
   done
   BWRAP_PID=""; INFO_FILE=""
   kill_child "$TIMER_PID" TERM; TIMER_PID=""
-  if [[ $NETWORK == isolated ]]; then
+  if own_net; then
     if [[ -s $d/error ]]; then
       msg="$(cat -- "$d/error")"
       die "$msg"

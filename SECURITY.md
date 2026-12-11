@@ -30,14 +30,14 @@ compositor.
   (`BWRAP_ALLOW_BACKPORT=1`, for distributions that backport the fix). A
   self-built `/usr/local/bin/bwrap` takes precedence over the distribution's.
 - On Ubuntu, unprivileged user namespaces need an AppArmor profile for bwrap.
-- **pasta** (package passt) is required even if you use the shared network, so
-  that isolation is always available.
+- **pasta** (package passt) is required whatever the network setting, so
+  that an own network is always available.
 - **python3** under `/usr` (the distribution's). Small parts of it run inside the
   sandbox, which can see only `/usr`.
 - **flock** (util-linux).
-- For `NETWORK=internet` (the default): **nft** (package nftables) under `/usr`
-  or `/sbin`, and `ip` (iproute2). Without nft that setting refuses to start;
-  setup offers the others.
+- For `NETWORK=internet` (the default) and `NETWORK=selected`: **nft** (package
+  nftables) under `/usr` or `/sbin`, and `ip` (iproute2). Without nft those
+  settings refuse to start; setup offers the others.
 
 ## 3. What the app sees
 
@@ -67,7 +67,7 @@ Nothing else of your home folder or file system is visible.
   on.
 - **File descriptors**: every sandbox is started through a small launcher that
   closes all file descriptors except the ones bwrap itself consumes and, with
-  the isolated network, the read end of the start-gate pipe, which the start
+  the sandbox's own network, the read end of the start-gate pipe, which the start
   gate inside closes before anything else runs. The script's own lock files and
   its Wayland helper pipe never reach the sandbox. The launcher also dies with
   the script (parent-death signal). For the app and `--shell` it also checks
@@ -167,15 +167,30 @@ Nothing else of your home folder or file system is visible.
 
 ## 6. Network
 
-- **Internet only** (`internet`, the default): as isolated (below), plus a
-  packet filter in the sandbox's network namespace that refuses everything
-  except the public internet. It is loaded with nft, from outside the sandbox
-  (the launcher that starts pasta joins the namespace's owning user namespace
-  first), before pasta starts and so before the app runs. If nft fails, the app
-  doesn't start (fail closed, through the start gate below). The app's
-  processes live in a user namespace below the one that owns the network, so
-  they have no rights over it: nothing inside can change or remove the filter
-  (tested: `nft flush ruleset` inside fails).
+| Setup choice | `NETWORK=` |
+|---|---|
+| 1. No network connectivity | `none` |
+| 2. Public internet only (default) | `internet` |
+| 3. Specific networks | `selected`, with `NETWORK_ALLOW=( interface names )` |
+| 4. All networks (+localhost) | `all` |
+
+- **The sandbox's own network** (`internet`, `selected`): the app has its own
+  network namespace, connected to the internet by pasta. pasta runs on the
+  host, never inside the sandbox. No ports are forwarded in either direction,
+  and the host's loopback is not mapped in, so services that listen only on
+  `127.0.0.1` on your computer are out of reach. DNS goes to a link-local
+  address that pasta forwards to your resolver.
+  - **Fails closed**: the app is started only after the network helper reports
+    that the filter (below) and pasta succeeded. A start gate inside the
+    sandbox waits for an explicit "ok"; anything else (nft or pasta failed, the
+    helper died, a timeout) means nothing is started.
+  - **The filter**: a packet filter in the sandbox's network namespace,
+    loaded with nft from outside the sandbox (the launcher that starts pasta
+    joins the namespace's owning user namespace first), before pasta starts and
+    so before the app runs. The app's processes live in a user namespace below
+    the one that owns the network, so they have no rights over it: nothing
+    inside can change or remove the filter (tested: `nft flush ruleset` inside
+    fails).
   - Refused (at once, with "no route to host" or, for IPv6, "permission
     denied"): private, carrier-grade NAT (100.64.0.0/10: Tailscale, Cloudflare
     WARP's own addresses), link-local, loopback, multicast, documentation,
@@ -185,40 +200,42 @@ Nothing else of your home folder or file system is visible.
     this computer has an address in (its LAN subnets, its public IPv6 /64,
     Docker and VM bridges, VPN interfaces), as `ip -j address` lists them at
     launch. Allowed: DNS to `DNS_FORWARD_ADDR` (pasta forwards it to your
-    resolver) and the neighbour discovery IPv6 needs.
+    resolver) and the neighbour discovery IPv6 needs. (pasta gives the sandbox
+    this computer's own address; connecting to it reaches the sandbox itself.)
+  - **`selected`** also allows, before those refusals, what this computer
+    reaches through each interface in `NETWORK_ALLOW`: the networks it has
+    addresses in and the destinations of its routes (in every routing table,
+    so a Tailscale tailnet's peers and subnet routes count), as `ip -j
+    address` and `ip -j route` list them at launch. Loopback, link-local and
+    multicast are never allowed. Setup lists the interfaces with a guess at
+    what each is (from its name: Wi-Fi, wired, Tailscale, WireGuard, Cloudflare
+    WARP, Docker, libvirt ...). Names in `NETWORK_ALLOW` that aren't plain
+    interface names are ignored, with a notice.
   - Not covered: the route the app's internet traffic takes is your computer's.
     With a full-tunnel VPN (Cloudflare WARP, a Tailscale exit node), it goes
     through that VPN, and services on *public* addresses that trust traffic from
     your VPN (for example company apps behind Cloudflare Access with WARP device
     posture) are reachable. A VPN that routes a *public* address range to a
-    private network is reachable too. Networks this computer joins after the app
-    started aren't in the list, unless their addresses are private.
+    private network is reachable too. Networks or routes that appear after the
+    app started aren't in the lists: one at a private address is refused until
+    the next start.
   - Not used: binding pasta's outgoing traffic to one interface (such as
     Wi-Fi). With a full-tunnel VPN that blocks traffic outside its tunnel
     (WARP does), that leaves the app with no internet at all.
-- **Isolated** (`isolated`): the app has its own network namespace, connected to
-  the internet by pasta. pasta runs on the host, never inside the sandbox. No
-  ports are forwarded in either direction, and the host's loopback is not mapped
-  in, so services that listen only on `127.0.0.1` on your computer are out of
-  reach. DNS goes to a link-local address that pasta forwards to your resolver.
-  - **Fails closed**: the app is started only after the network helper reports
-    that pasta succeeded. A start gate inside the sandbox waits for an explicit
-    "ok"; anything else (pasta failed, the helper died, a timeout) means nothing
-    is started.
-  - Still reachable: the internet, other devices on your LAN, and services on
-    your computer that listen on its non-loopback addresses (LAN, VPN or bridge
-    interfaces).
-- **Shared** (opt-in): the host's network namespace as it is. That includes
-  everything on `127.0.0.1`, and the host's **abstract Unix sockets**. Where
-  XWayland runs, that includes its X11 socket, through which the app can read
-  and type into other X11 windows, for example a terminal: effectively running
-  commands outside the sandbox. A D-Bus bus listening on an abstract socket
-  would also let it start programs outside the sandbox. Use shared only for apps
-  that need it.
-- **None** (`none`): its own network namespace with nothing connected: only
-  its own loopback. pasta isn't started.
-- `NETWORK` in `sandbox.conf` must be `internet`, `isolated`, `shared` or
-  `none`. Anything else (a typo) is reported and treated as `isolated`.
+- **All networks (+localhost)** (`all`, opt-in): the host's network namespace
+  as it is. That includes everything on `127.0.0.1`, and the host's **abstract
+  Unix sockets**. Where XWayland runs, that includes its X11 socket, through
+  which the app can read and type into other X11 windows, for example a
+  terminal: effectively running commands outside the sandbox. A D-Bus bus
+  listening on an abstract socket would also let it start programs outside the
+  sandbox. Use it only for apps that need it.
+- **No network connectivity** (`none`): its own network namespace with nothing
+  connected: only its own loopback. pasta isn't started.
+- Older names: `shared` is read as `all`. `isolated` (the sandbox's own network
+  without the filter: the internet, other devices on your LAN, VPN networks,
+  and services on your computer that listen on its non-loopback addresses)
+  still works as it did, until `--configure` replaces it.
+- Any other `NETWORK` value (a typo) is reported and treated as `internet`.
 
 ## 7. Optional host services (asked during setup, off by default)
 
@@ -268,7 +285,7 @@ them as hostile:
   shared with your desktop's runtime files.
 - The short helper sandboxes (identifying the installed AppImage, reading its
   menu data, `--add-ssh-host`) get less than the app: no GPU, no network (not
-  even with `NETWORK=shared`), no ssh-agent, no audio, no display, no Downloads
+  even with `NETWORK=all`), no ssh-agent, no audio, no display, no Downloads
   folder, and the system's `PATH` (never the app-writable `home/.local/bin`).
   The launcher that unpacks and starts the app also uses the system's `PATH`
   for its own commands; the app gets its usual one. (This doesn't undo a
@@ -377,10 +394,9 @@ them as hostile:
   signal the sandbox's processes.
 - The app can rewrite its own AppImage in `app/` (self-update). Only ever start
   it through the script, never directly.
-- Shared networking gives up most of the network isolation (section 6).
-  Isolated networking reaches your local network and VPNs; internet-only
-  networking still uses your computer's route to the internet, VPN included
-  (section 6).
+- "All networks (+localhost)" gives up most of the network isolation (section
+  6). "Public internet only" and "specific networks" still use your computer's
+  route to the internet, VPN included (section 6).
 - The protection against injecting keystrokes into the starting terminal rests
   on `--new-session`.
 
