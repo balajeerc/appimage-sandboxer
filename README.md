@@ -306,3 +306,22 @@ trade-offs.
 
 `tests/run.sh` runs scenario tests against stand-in AppImages in a scratch
 folder; [tests/README.md](tests/README.md) explains what they need and cover.
+
+## Working on the script
+
+`appimage-sandbox.sh` is built from the files in `src/`. Edit those, then run
+`./build.py` (needs only python3 and bash) and commit both:
+
+- `src/main/NN-*.sh`: the bash script in parts, joined in file name order
+- `src/py/*.py`: the Python programs it runs (the seccomp filter, the network
+  setup, the Wayland security context, the tray icon, ...)
+- `src/sh/*.sh`: the sh programs it runs, mostly inside a sandbox
+
+A line `#@include py/NAME.py` in a part pulls that file in; `build.py`
+explains the rules. `./build.py --where N` tells you which source line is line
+N of the built script (shellcheck and bash report built-script lines).
+
+A git hook checks every commit: the built script matches `src/`, shellcheck
+(the built script, the tests, and `src/sh` as sh) and ruff (the Python). To set
+it up in a clone, install [prek](https://github.com/j178/prek) and run
+`prek install`. To check all files by hand, run `prek run --all-files`.

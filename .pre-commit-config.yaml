@@ -1,0 +1,30 @@
+# Git hooks, run by prek (https://github.com/j178/prek; also works with pre-commit).
+# One-time setup in a clone:  prek install
+# Check everything by hand:   prek run --all-files
+repos:
+  - repo: local
+    hooks:
+      - id: build-up-to-date
+        name: appimage-sandbox.sh matches src/ (./build.py --check)
+        entry: python3 build.py --check
+        language: system
+        pass_filenames: false
+        always_run: true
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1   # = shellcheck 0.11.0, the same on every machine
+    hooks:
+      # The built script (checked whole: the parts in src/main/ aren't programs
+      # on their own) and the tests.
+      - id: shellcheck
+        exclude: ^src/
+      # The sh programs the script runs with /bin/sh -c.
+      - id: shellcheck
+        name: shellcheck (src/sh, as sh)
+        files: ^src/sh/
+        args: [--shell=sh]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check   # rules in ruff.toml

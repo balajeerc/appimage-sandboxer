@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Built from src/ by build.py: edit the files there and run ./build.py, not this file.
 # appimage-sandbox.sh - run any AppImage inside a bubblewrap sandbox.
 #
 # Install once (e.g. as ~/.local/bin/appimage-sandbox.sh). Then, for each app,
@@ -218,11 +219,13 @@ GOT_SIGNAL=0
 PID_FILE=""
 # Why the app ended, for sandbox.log (or the terminal). Builtins only: also used
 # in signal traps.
+# shellcheck disable=SC2329  # used by on_signal and the USR1 trap
 log_event() {   # log_event MESSAGE
   local now
   printf -v now '%(%F %T)T' -1
   printf 'sandbox: %s %s\n' "$now" "$1" >&2 2>/dev/null || true
 }
+# shellcheck disable=SC2329  # used by on_signal
 signal_name() { case $1 in 1) echo HUP ;; 2) echo INT ;; 15) echo TERM ;; *) echo "$1" ;; esac; }
 # shellcheck disable=SC2329  # on_exit and on_signal are run by traps
 on_exit() {
@@ -1555,6 +1558,7 @@ build_args() {
 # shellcheck disable=SC2016  # expanded inside a sandbox, not here
 ID_SNIPPET='
 "$1" --appimage-extract "*.desktop" >/dev/null || echo "(--appimage-extract exited with status $?)" >&2
+# shellcheck disable=SC2012  # runs in the sandbox; the host checks what it prints
 d=$(ls squashfs-root/*.desktop 2>/dev/null | head -n1)
 if [ -n "$d" ]; then
   printf "ID %s\n" "$(basename "$d" .desktop)"
@@ -2235,6 +2239,7 @@ if [[ $MODE == install ]]; then
   # shellcheck disable=SC2016  # expanded inside the sandbox, not here
   extract='
 set -e
+# shellcheck disable=SC2012  # newest by date; the host checks what this prints
 ai=$(ls -t /opt/app/*.[Aa]pp[Ii]mage 2>/dev/null | head -n1)
 [ -n "$ai" ] || { echo "no AppImage found" >&2; exit 1; }
 chmod u+x "$ai"
@@ -2355,7 +2360,8 @@ fi
 inner='
 trap : TERM
 app_path=$PATH
-PATH='"$SYS_PATH"'; export PATH
+# shellcheck disable=SC2016,SC2089,SC2090,SC2123  # the main script splices in SYS_PATH here
+export PATH='"$SYS_PATH"'
 rm -rf "$TMPDIR" 2>/dev/null; mkdir -p "$TMPDIR"
 ai=$1; shift
 chmod u+x "$ai"
@@ -2737,7 +2743,8 @@ linger_watch() {
       break
     fi
   done
-  kill $(jobs -p) 2>/dev/null    # the other one (notification or tray icon)
+  local pids; mapfile -t pids < <(jobs -p)
+  if (( ${#pids[@]} )); then kill "${pids[@]}" 2>/dev/null; fi    # the other one (notification or tray icon)
 }
 
 add_display
