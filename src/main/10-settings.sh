@@ -1,3 +1,7 @@
+# The script's own version, for --version and bug reports. Bump it with each release
+# (the release tag is v$VERSION). readonly, so sandbox.conf can't change it.
+readonly VERSION=1.0.1
+
 # --- settings: defaults, overridden by sandbox.conf (written by the setup questions) ---
 APP_ID=""               # which app this folder belongs to (set automatically)
 NAME=""                 # menu / notification name (default: from the AppImage)

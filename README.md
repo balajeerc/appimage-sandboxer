@@ -94,6 +94,7 @@ appimage-sandbox.sh --uninstall-desktop  remove it from the app menu
 appimage-sandbox.sh --uninstall       remove this app's sandbox (asks first; can keep
                                       the AppImage and/or its data)
 appimage-sandbox.sh --add-ssh-host HOST   let the app ssh to HOST the way you do
+appimage-sandbox.sh --version         which version of this script it is
 appimage-sandbox.sh --help            the same summary
 ```
 

@@ -18,6 +18,7 @@ repos:
       # on their own) and the tests.
       - id: shellcheck
         exclude: ^src/
+        args: [--external-sources]   # follow tests/lib.sh even when only run.sh changed
       # The sh programs the script runs with /bin/sh -c.
       - id: shellcheck
         name: shellcheck (src/sh, as sh)

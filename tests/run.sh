@@ -247,6 +247,10 @@ t_mistyped_option() {
   local d; d=$(new_folder opts); make_sandbox "$d"
   run_bg_plain "$S/out" --dir "$d" --confgure; [[ $? == 2 ]] || fail "exit status not 2"
   assert_grep "unknown option --confgure" "$S/out"
+  # --version: works anywhere (no app folder needed), prints only the version
+  (cd / && "$SCRIPT" --version) >"$S/out" 2>&1 || fail "--version failed"
+  assert_grep '^appimage-sandbox [0-9]+\.[0-9]+\.[0-9]+$' "$S/out"
+  [[ $(wc -l <"$S/out") == 1 ]] || fail "--version printed more than one line"
   : >"$S/empty"
   run_tty "$S/out" "$S/empty" -- --dir "$d" -- --foo bar || fail "launch"
   assert_grep 'args=--foo bar' "$S/out"

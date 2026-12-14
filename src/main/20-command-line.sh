@@ -17,6 +17,7 @@ while (( $# )); do
     --add-ssh-host)      [[ $# -ge 2 ]] || { echo "$ME: --add-ssh-host needs a host name" >&2; exit 2; }
                          MODE=addssh; ADD_HOST=$2; shift 2 ;;
     --add-ssh-host=*)    MODE=addssh; ADD_HOST=${1#--add-ssh-host=}; shift ;;
+    -V|--version)        echo "appimage-sandbox $VERSION"; exit 0 ;;
     -h|--help)           awk 'NR > 1 && !/^#/ {exit} NR > 1' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --)                  AFTER_DASHES=1; shift; break ;;
     -*)                  printf '%s: unknown option %q; to pass options to the app, put them after --\n' "$ME" "$1" >&2

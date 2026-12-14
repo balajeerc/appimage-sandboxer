@@ -29,6 +29,7 @@
 #                     the app uses them through your ssh-agent, so turn on ssh-agent
 #                     forwarding (--configure) and keep the key loaded (ssh-add).
 #                     Run it again to update; it only replaces its own entry.
+#   appimage-sandbox.sh --version      which version of this script it is
 # Options for the app itself go after "--"; unknown options are refused.
 #
 # Everything for an app stays in its folder:

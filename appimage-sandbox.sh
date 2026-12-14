@@ -30,6 +30,7 @@
 #                     the app uses them through your ssh-agent, so turn on ssh-agent
 #                     forwarding (--configure) and keep the key loaded (ssh-add).
 #                     Run it again to update; it only replaces its own entry.
+#   appimage-sandbox.sh --version      which version of this script it is
 # Options for the app itself go after "--"; unknown options are refused.
 #
 # Everything for an app stays in its folder:
@@ -84,6 +85,10 @@ set -euo pipefail
 # Inherited file handles are never passed on (the ones the script uses itself
 # are 3-9; anything else is closed before each sandbox starts).
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+
+# The script's own version, for --version and bug reports. Bump it with each release
+# (the release tag is v$VERSION). readonly, so sandbox.conf can't change it.
+readonly VERSION=1.0.1
 
 # --- settings: defaults, overridden by sandbox.conf (written by the setup questions) ---
 APP_ID=""               # which app this folder belongs to (set automatically)
@@ -149,6 +154,7 @@ while (( $# )); do
     --add-ssh-host)      [[ $# -ge 2 ]] || { echo "$ME: --add-ssh-host needs a host name" >&2; exit 2; }
                          MODE=addssh; ADD_HOST=$2; shift 2 ;;
     --add-ssh-host=*)    MODE=addssh; ADD_HOST=${1#--add-ssh-host=}; shift ;;
+    -V|--version)        echo "appimage-sandbox $VERSION"; exit 0 ;;
     -h|--help)           awk 'NR > 1 && !/^#/ {exit} NR > 1' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --)                  AFTER_DASHES=1; shift; break ;;
     -*)                  printf '%s: unknown option %q; to pass options to the app, put them after --\n' "$ME" "$1" >&2
